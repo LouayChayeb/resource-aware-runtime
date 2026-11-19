@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crate::job::Job;
+use crate::exec::job::Job;
 
 /// A job waiting in a scheduler.
 pub struct Pending {
@@ -200,7 +200,7 @@ impl Scheduler for PriorityAging {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::job::{Priority, Requirements};
+    use crate::exec::job::{Priority, Requirements};
 
     fn pending(id: u64, memory: u64, priority: Priority) -> Pending {
         Pending::new(Job {

@@ -5,9 +5,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use crate::job::{Job, JobId, JobReport, Outcome, Requirements, SubmitError};
-use crate::resources::Meter;
-use crate::scheduler::{Fifo, Pending, Scheduler};
+use crate::exec::job::{Job, JobId, JobReport, Outcome, Requirements, SubmitError};
+use crate::exec::scheduler::{Fifo, Pending, Scheduler};
+use crate::isolation::process::{self, ProcessLimits};
+use crate::measure::resources::Meter;
+use crate::memory::arena;
+use std::process::Command;
 
 /// How a pool is sized and what it is allowed to use.
 #[derive(Debug, Clone, Copy)]
@@ -167,11 +170,27 @@ impl WorkerPool {
         self.enqueue(name.into(), requirements, Box::new(work), false)
     }
 
+    /// Queue a job that runs `command` as a child process under `limits`.
+    /// Blocks while the queue is full. The report's `process` field holds the
+    /// exit status, CPU time, peak RSS and output; a non-zero exit, a signal
+    /// or a timeout makes the outcome `Failed`.
+    pub fn submit_process(
+        &mut self,
+        name: impl Into<String>,
+        requirements: Requirements,
+        command: Command,
+        limits: ProcessLimits,
+    ) -> Result<JobId, SubmitError> {
+        self.submit_with(name, requirements, move || {
+            process::record(process::run_process(command, limits));
+        })
+    }
+
     fn enqueue(
         &mut self,
         name: String,
         requirements: Requirements,
-        work: crate::job::Work,
+        work: crate::exec::job::Work,
         block: bool,
     ) -> Result<JobId, SubmitError> {
         let config = self.shared.config;
@@ -269,11 +288,15 @@ fn worker_loop(worker: usize, shared: Arc<Shared>, reports: Sender<JobReport>) {
         let start = Instant::now();
         let meter = Meter::start();
         let result = panic::catch_unwind(AssertUnwindSafe(work));
-        let usage = meter.finish();
+        let mut usage = meter.finish();
         let ran = start.elapsed();
-        let outcome = match result {
-            Ok(()) => Outcome::Completed,
-            Err(payload) => Outcome::Panicked(panic_message(&*payload)),
+        // Empty the worker's scratch arena so the next job starts clean.
+        usage.scratch_peak = arena::reset_scratch();
+        let process = process::take_last_report();
+        let outcome = match (result, &process) {
+            (Err(payload), _) => Outcome::Panicked(panic_message(&*payload)),
+            (Ok(()), Some(p)) if !p.succeeded() => Outcome::Failed(p.describe()),
+            (Ok(()), _) => Outcome::Completed,
         };
 
         // Give the reservation back and wake every waiting worker: a job that
@@ -293,6 +316,7 @@ fn worker_loop(worker: usize, shared: Arc<Shared>, reports: Sender<JobReport>) {
             ran,
             usage,
             outcome,
+            process,
         });
     }
 }

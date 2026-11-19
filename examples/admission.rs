@@ -1,11 +1,11 @@
 //! Shows the three ways the pool protects itself from too much work.
-//! Run with: cargo run --release --bin admission
+//! Run with: cargo run --release --example admission
 
 use std::hint::black_box;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use runtime::stats::fmt_bytes;
+use runtime::measure::stats::fmt_bytes;
 use runtime::{PoolConfig, Requirements, SubmitError, WorkerPool};
 
 const MIB: u64 = 1 << 20;

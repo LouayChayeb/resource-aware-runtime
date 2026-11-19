@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::job::{JobReport, Outcome};
+use crate::exec::job::{JobReport, Outcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Percentiles {
@@ -39,7 +39,8 @@ pub fn nearest_rank(sorted: &[Duration], p: f64) -> Duration {
 pub struct Summary {
     pub jobs: usize,
     pub completed: usize,
-    pub panicked: usize,
+    /// Jobs that panicked or, for process jobs, failed.
+    pub failed: usize,
     pub wall: Duration,
     /// Jobs finished per second of wall time.
     pub throughput: f64,
@@ -64,7 +65,7 @@ impl Summary {
         Summary {
             jobs: reports.len(),
             completed,
-            panicked: reports.len() - completed,
+            failed: reports.len() - completed,
             wall,
             throughput: if secs > 0.0 {
                 reports.len() as f64 / secs
@@ -101,8 +102,8 @@ impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "jobs        {} ({} ok, {} panicked)",
-            self.jobs, self.completed, self.panicked
+            "jobs        {} ({} ok, {} failed)",
+            self.jobs, self.completed, self.failed
         )?;
         writeln!(f, "wall time   {:.2?}", self.wall)?;
         writeln!(f, "throughput  {:.1} jobs/s", self.throughput)?;

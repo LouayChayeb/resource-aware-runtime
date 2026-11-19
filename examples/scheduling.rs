@@ -1,5 +1,5 @@
 //! Runs one mixed workload under each scheduling policy and compares how long
-//! each kind of job waited. Run with: cargo run --release --bin scheduling
+//! each kind of job waited. Run with: cargo run --release --example scheduling
 
 use std::thread;
 use std::time::{Duration, Instant};

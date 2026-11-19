@@ -19,6 +19,9 @@ pub struct Usage {
     /// Bytes still held when the job ended (leaked, or handed to another
     /// thread). Negative if the job freed memory allocated before it started.
     pub retained: i64,
+    /// Peak bytes used in the worker's scratch arena. Arena memory comes
+    /// straight from the OS, so it is not part of `allocated` or `peak`.
+    pub scratch_peak: u64,
 }
 
 /// Snapshot taken when a job starts. `finish` turns it into a `Usage`.
@@ -46,6 +49,7 @@ impl Meter {
             allocated: ALLOCATED.with(Cell::get) - self.allocated,
             peak: (PEAK.with(Cell::get) - self.live).max(0) as u64,
             retained: LIVE.with(Cell::get) - self.live,
+            scratch_peak: 0,
         }
     }
 }

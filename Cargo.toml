@@ -6,3 +6,16 @@ default-run = "runtime"
 
 [dependencies]
 libc = "0.2.191"
+
+# Benchmarks are plain programs with their own main, not libtest benches.
+[[bench]]
+name = "scaling"
+harness = false
+
+[[bench]]
+name = "allocators"
+harness = false
+
+[[bench]]
+name = "threads"
+harness = false

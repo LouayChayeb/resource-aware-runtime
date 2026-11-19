@@ -2,7 +2,7 @@ use std::hint::black_box;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use runtime::stats::fmt_bytes;
+use runtime::measure::stats::fmt_bytes;
 use runtime::{Outcome, Summary, WorkerPool};
 
 const WORKERS: usize = 4;
@@ -58,6 +58,7 @@ fn main() {
         let outcome = match &r.outcome {
             Outcome::Completed => "ok".to_string(),
             Outcome::Panicked(msg) => format!("panicked: {msg}"),
+            Outcome::Failed(msg) => format!("failed: {msg}"),
         };
         let u = &r.usage;
         println!(

@@ -1,16 +1,31 @@
-pub mod job;
-pub mod pool;
-pub mod resources;
-pub mod scheduler;
-pub mod stats;
+//! A resource-aware execution runtime: a worker pool that schedules jobs,
+//! measures what each one uses, enforces limits, and comes with its own
+//! memory allocators.
+//!
+//! - `exec`: jobs, the worker pool, scheduling policies
+//! - `measure`: per-job CPU and memory, run summaries
+//! - `memory`: arena, size-class and thread-cached allocators
+//! - `isolation`: process jobs with rlimits and cgroups
 
-pub use job::{JobId, JobReport, Outcome, Priority, Requirements, SubmitError};
-pub use pool::{PoolConfig, WorkerPool};
-pub use resources::Usage;
-pub use scheduler::{Fifo, PriorityAging, Scheduler, SkipAhead};
-pub use stats::{Percentiles, Summary};
+pub mod exec;
+pub mod isolation;
+pub mod measure;
+pub mod memory;
 
-/// Every program that uses this crate (the demo, the benchmarks, the tests)
-/// gets the counting allocator, so per-job memory numbers are always real.
+pub use exec::job::{JobId, JobReport, Outcome, Priority, Requirements, SubmitError};
+pub use exec::pool::{PoolConfig, WorkerPool};
+pub use exec::scheduler::{Fifo, PriorityAging, Scheduler, SkipAhead};
+pub use isolation::cgroup::{CgroupLimits, CgroupStats};
+pub use isolation::process::{ExitKind, ProcessLimits, ProcessReport, run_process};
+pub use measure::resources::Usage;
+pub use measure::stats::{Percentiles, Summary};
+pub use memory::allocator::{RawAllocator, SystemAllocator};
+pub use memory::arena::{Arena, scratch};
+pub use memory::size_class::SizeClassAllocator;
+pub use memory::thread_cache::{SharedSizeClasses, ThreadCache};
+pub use memory::trace::Trace;
+
+/// Every program that uses this crate (the demo, examples, benchmarks and
+/// tests) gets the counting allocator, so per-job memory numbers are real.
 #[global_allocator]
-static ALLOCATOR: resources::TrackingAllocator = resources::TrackingAllocator;
+static ALLOCATOR: measure::resources::TrackingAllocator = measure::resources::TrackingAllocator;

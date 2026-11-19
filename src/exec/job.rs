@@ -1,7 +1,8 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::resources::Usage;
+use crate::isolation::process::ProcessReport;
+use crate::measure::resources::Usage;
 
 pub type JobId = u64;
 
@@ -50,6 +51,8 @@ pub struct Job {
 pub enum Outcome {
     Completed,
     Panicked(String),
+    /// A process job that didn't exit with code 0.
+    Failed(String),
 }
 
 /// What happened to one job, sent back by the worker that ran it.
@@ -66,6 +69,8 @@ pub struct JobReport {
     /// CPU time and memory the job used.
     pub usage: Usage,
     pub outcome: Outcome,
+    /// Set for jobs submitted with `submit_process`.
+    pub process: Option<ProcessReport>,
 }
 
 impl JobReport {

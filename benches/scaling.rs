@@ -1,5 +1,5 @@
 //! Runs the same jobs with different worker counts to show where adding
-//! workers stops helping. Run with: cargo run --release --bin scaling
+//! workers stops helping. Run with: cargo bench --bench scaling
 
 use std::hint::black_box;
 use std::thread;
