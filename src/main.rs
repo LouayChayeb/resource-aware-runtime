@@ -1,7 +1,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use runtime::{Outcome, WorkerPool};
+use runtime::{Outcome, Summary, WorkerPool};
 
 const WORKERS: usize = 4;
 const JOBS: usize = 12;
@@ -38,8 +38,6 @@ fn main() {
 
     let sequential = JOB_TIME * (JOBS as u32 + 1);
     println!();
-    println!(
-        "{} jobs on {WORKERS} workers: {total:.2?} (one at a time would take about {sequential:.2?})",
-        reports.len()
-    );
+    println!("{WORKERS} workers (one at a time would take about {sequential:.2?})");
+    print!("{}", Summary::new(&reports, total));
 }

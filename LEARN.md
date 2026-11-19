@@ -15,15 +15,16 @@ Tick each one when you can explain it without notes.
 - [ ] **Graceful shutdown**: finish queued work, then stop the threads. Where: `WorkerPool::shutdown`.
 - [ ] **Failure isolation**: one job crashing must not kill a worker. Where: `catch_unwind` in `worker_loop`.
 - [ ] **Queueing time vs. run time**: how long a job waited vs. how long it ran. Where: `JobReport.waited` and `JobReport.ran`.
-- [ ] **CPU-bound vs. I/O-bound work**: what each kind of job does with a core.
+- [ ] **CPU-bound vs. I/O-bound work**: what each kind of job does with a core. Where: `src/bin/scaling.rs`.
 
 Rust for this part: closures, `FnOnce`, `Send`/`'static`, `Box<dyn ...>`, `Arc`, `Mutex`, `Condvar`, `mpsc`, `Drop`, panics and `catch_unwind`.
 
 ## 2. Measuring (next)
 
-- [ ] **Throughput vs. latency**
-- [ ] **Percentiles (P50/P95/P99) and tail latency**
-- [ ] **Benchmark method**: warm-up, repeat runs, variance, release builds
+- [ ] **Throughput vs. latency**. Where: `Summary` in `src/stats.rs`.
+- [ ] **Percentiles (P50/P95/P99) and tail latency**. Where: `nearest_rank` and `Percentiles` in `src/stats.rs`.
+- [ ] **Benchmark method**: warm-up, repeat runs, variance, release builds. Where: `src/bin/scaling.rs` (warm-up only for now).
+- [ ] **Amdahl's law and scaling limits**: why adding workers stops helping. Where: `src/bin/scaling.rs`.
 - [ ] **Little's Law**: average jobs in the system = arrival rate × average time each job spends in the system
 
 ## 3. Memory (allocator sprints)
