@@ -45,6 +45,13 @@ pub struct Summary {
     pub throughput: f64,
     pub waited: Option<Percentiles>,
     pub ran: Option<Percentiles>,
+    pub cpu: Option<Percentiles>,
+    /// CPU time of all jobs added together.
+    pub cpu_total: Duration,
+    /// Bytes allocated by all jobs added together.
+    pub allocated_total: u64,
+    /// The largest peak of any single job.
+    pub peak_max: u64,
 }
 
 impl Summary {
@@ -66,7 +73,27 @@ impl Summary {
             },
             waited: Percentiles::of(reports.iter().map(|r| r.waited).collect()),
             ran: Percentiles::of(reports.iter().map(|r| r.ran).collect()),
+            cpu: Percentiles::of(reports.iter().map(|r| r.usage.cpu).collect()),
+            cpu_total: reports.iter().map(|r| r.usage.cpu).sum(),
+            allocated_total: reports.iter().map(|r| r.usage.allocated).sum(),
+            peak_max: reports.iter().map(|r| r.usage.peak).max().unwrap_or(0),
         }
+    }
+}
+
+/// Human-readable byte count: 512 B, 1.5 KiB, 40.0 MiB.
+pub fn fmt_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 
@@ -84,7 +111,11 @@ impl fmt::Display for Summary {
             "{:<10} {:>9} {:>9} {:>9} {:>9}",
             "", "p50", "p95", "p99", "max"
         )?;
-        for (label, p) in [("waited", self.waited), ("ran", self.ran)] {
+        for (label, p) in [
+            ("waited", self.waited),
+            ("ran", self.ran),
+            ("cpu", self.cpu),
+        ] {
             match p {
                 Some(p) => writeln!(
                     f,
@@ -94,6 +125,13 @@ impl fmt::Display for Summary {
                 None => writeln!(f, "{label:<10} no jobs")?,
             }
         }
+        writeln!(f, "cpu total   {:.2?}", self.cpu_total)?;
+        writeln!(
+            f,
+            "memory      {} allocated in total, largest job peak {}",
+            fmt_bytes(self.allocated_total),
+            fmt_bytes(self.peak_max)
+        )?;
         Ok(())
     }
 }
@@ -130,6 +168,13 @@ mod tests {
         let p = Percentiles::of(ms(&[30, 10, 20])).unwrap();
         assert_eq!(p.p50, Duration::from_millis(20));
         assert_eq!(p.max, Duration::from_millis(30));
+    }
+
+    #[test]
+    fn bytes_are_formatted_with_binary_units() {
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(1536), "1.5 KiB");
+        assert_eq!(fmt_bytes(40 << 20), "40.0 MiB");
     }
 
     #[test]

@@ -29,6 +29,11 @@ Rust for this part: closures, `FnOnce`, `Send`/`'static`, `Box<dyn ...>`, `Arc`,
 
 ## 3. Memory (allocator sprints)
 
+- [ ] **Wall time vs. CPU time**: a sleeping thread uses wall time but no CPU time. Where: `thread_cpu_time` in `src/resources.rs`.
+- [ ] **System calls and `libc`**: how Rust calls Linux directly (`clock_gettime`). Where: `src/resources.rs`.
+- [ ] **The global allocator**: every `Vec`/`Box`/`String` goes through it, and you can replace it. Where: `TrackingAllocator` in `src/resources.rs`, registered in `src/lib.rs`.
+- [ ] **Thread-local storage**: per-thread counters with no locking. Where: `thread_local!` in `src/resources.rs`.
+- [ ] **Allocated vs. peak vs. retained (leaks)**. Where: `Usage` in `src/resources.rs`.
 - [ ] **Stack vs. heap**
 - [ ] **Virtual memory, pages, page faults, TLB**
 - [ ] **System calls for memory**: `mmap`, `munmap`, `brk`

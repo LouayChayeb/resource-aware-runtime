@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use crate::job::{Job, JobId, JobReport, Outcome};
+use crate::resources::Meter;
 
 struct Queued {
     job: Job,
@@ -138,11 +139,14 @@ fn worker_loop(worker: usize, shared: Arc<Shared>, reports: Sender<JobReport>) {
         let Job { id, name, work } = queued.job;
 
         let start = Instant::now();
-        let outcome = match panic::catch_unwind(AssertUnwindSafe(work)) {
+        let meter = Meter::start();
+        let result = panic::catch_unwind(AssertUnwindSafe(work));
+        let usage = meter.finish();
+        let ran = start.elapsed();
+        let outcome = match result {
             Ok(()) => Outcome::Completed,
             Err(payload) => Outcome::Panicked(panic_message(&*payload)),
         };
-        let ran = start.elapsed();
 
         // Sending only fails if the pool is gone; then nobody wants the report.
         let _ = reports.send(JobReport {
@@ -151,6 +155,7 @@ fn worker_loop(worker: usize, shared: Arc<Shared>, reports: Sender<JobReport>) {
             worker,
             waited,
             ran,
+            usage,
             outcome,
         });
     }

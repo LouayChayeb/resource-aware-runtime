@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use crate::resources::Usage;
+
 pub type JobId = u64;
 
 /// The work a job does. `Send + 'static` because it runs on another thread.
@@ -27,5 +29,7 @@ pub struct JobReport {
     pub waited: Duration,
     /// Time spent running.
     pub ran: Duration,
+    /// CPU time and memory the job used.
+    pub usage: Usage,
     pub outcome: Outcome,
 }
