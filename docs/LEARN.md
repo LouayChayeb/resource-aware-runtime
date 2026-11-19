@@ -97,6 +97,27 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 
 ## 6. Running it as a service
 
-- [ ] **Persistence**: SQLite, then PostgreSQL
-- [ ] **Metrics**: Prometheus counters, gauges and histograms; Grafana dashboards
+- [ ] **Persistence**: SQLite, then PostgreSQL. Where: `src/store/`.
+- [ ] **Embedded vs. server databases**: SQLite is a library and a file; PostgreSQL is a separate process you connect to. Where: `src/store/sqlite.rs` vs. `src/store/postgres.rs`.
+- [ ] **One trait, two backends, one test suite**. Where: `HistoryStore` in `src/store/mod.rs`, `tests/common/mod.rs`.
+- [ ] **Schema migrations**: numbered, append-only. SQLite tracks them with `PRAGMA user_version`, PostgreSQL with a `schema_migrations` table. Where: `MIGRATIONS` in both store files.
+- [ ] **Transactions and atomicity**: a batch is saved completely or not at all. Where: `record` in both stores, test `a_failed_batch_leaves_nothing_behind`.
+- [ ] **Why batching writes matters**: SQLite pays a disk wait per commit, PostgreSQL a network round trip per statement. Where: `record_without_transaction`, `record_row_by_row`, `examples/history.rs`.
+- [ ] **Sending a batch as arrays (`UNNEST`)**: many rows in one statement. Where: `PgStore::record`.
+- [ ] **Parameterized queries and SQL injection**, and why identifiers (schema names) can't be parameters. Where: `$1`/`?1` placeholders, the schema-name check in `PgStore::connect`.
+- [ ] **Advisory locks**: making concurrent programs take turns at startup. Where: `pg_advisory_xact_lock` in `PgStore::connect`.
+- [ ] **Schemas as namespaces**: isolated tables per test. Where: `search_path` in `PgStore::connect`, `tests/postgres.rs`.
+- [ ] **Indexes, primary keys, `GROUP BY`, `LEFT JOIN`, `FILTER`**. Where: the schemas and `stats_by_name`, `runs`.
+- [ ] **WAL journal mode and `synchronous`**: durability vs. speed. Where: `SqliteStore::open`.
+- [ ] **Metrics**: Prometheus counters, gauges and histograms; Grafana dashboards. Where: `src/measure/metrics.rs`.
+- [ ] **Counter vs. gauge vs. histogram**: what each one can answer, and why a counter is graphed as a rate. Where: `Metrics` in `src/measure/metrics.rs`.
+- [ ] **Cumulative histogram buckets**: `le` means "at most", and `+Inf` equals the count. Where: `Histogram::render`.
+- [ ] **The Prometheus text format and scraping (pull, not push)**. Where: `MetricsHandle::render` in `src/exec/pool.rs`.
+- [ ] **HTTP/1.1 by hand**: request line, headers, the blank line, `Content-Length`. Where: `handle` in `src/measure/http.rs`.
+- [ ] **TCP sockets with `std::net`**: bind, accept, non-blocking accept for a clean shutdown. Where: `MetricsServer::start`.
+- [ ] **PromQL basics**: `rate()` turns a counter into "per second"; `histogram_quantile()` estimates P95 from buckets; `sum by (label)`. Where: `monitoring/grafana/dashboards/runtime.json`.
+- [ ] **Scrape interval vs. rate window**: why `rate(...[30s])` needs several scrapes inside the window. Where: `monitoring/prometheus.yml` (2 s) and the dashboard (30 s).
+- [ ] **Provisioning**: Grafana data sources and dashboards defined as files, not clicked together. Where: `monitoring/grafana/provisioning/`.
+- [ ] **Containers and host networking**: why `--network host` lets Prometheus reach `127.0.0.1:9898`. Where: `scripts/monitoring.sh`.
+- [ ] **Lock-free counters (relaxed atomics)**: why `Ordering::Relaxed` is enough for independent counters. Where: `worker_loop` in `src/exec/pool.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`

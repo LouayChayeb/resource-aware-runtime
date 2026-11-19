@@ -20,6 +20,8 @@ src/
   measure/         measuring jobs
     resources.rs     per-job CPU time and heap use (counting global allocator)
     stats.rs         throughput, P50/P95/P99
+    metrics.rs       live counters, gauges, histograms (Prometheus format)
+    http.rs          tiny HTTP server for GET /metrics
   memory/          allocators, all behind one trait
     allocator.rs     RawAllocator trait, system allocator
     arena.rs         mmap'd bump arena, per-worker scratch arena
@@ -29,27 +31,40 @@ src/
   isolation/       process jobs
     process.rs       child processes with rlimits and a timeout
     cgroup.rs        per-job cgroups: RAM, CPU share, process count
+  store/           keeping results (job history), two backends, one trait
+    mod.rs           HistoryStore trait, shared row types
+    sqlite.rs        SQLite: a file, no server
+    postgres.rs      PostgreSQL: a server, many concurrent writers
   bin/hog.rs       misbehaving program used by tests and examples
 examples/          demos of one feature each
 benches/           benchmarks
 tests/             integration tests
 scripts/           delegated.sh: run inside a cgroup systemd delegates to you
+                   monitoring.sh: start/stop Prometheus and Grafana in Docker
+                   postgres.sh: start/stop a local PostgreSQL in Docker
+monitoring/        Prometheus config, Grafana data source and dashboard
 docs/LEARN.md      the concepts, with where each one lives in the code
 ```
 
 ## Run
 
 ```bash
-cargo test                              # all tests (cgroup tests skip themselves)
+cargo test                              # all tests (cgroup and PostgreSQL tests skip themselves
+                                        #  when their environment isn't there)
 ./scripts/delegated.sh cargo test --test cgroups   # cgroup tests for real
 
 cargo run --release                     # main demo
 cargo run --release --example admission # backpressure, admission control, memory budget
 cargo run --release --example scheduling
 cargo run --release --example arena
+cargo run --release --example serve     # live load; metrics at http://127.0.0.1:9898/metrics
+./scripts/monitoring.sh up              # then open http://localhost:3000 (dashboard "Runtime")
 
 cargo build --release                   # builds `hog`, needed by the next two
 cargo run --release --example processes
+cargo run --release --example history   # saves every job to runtime.db (SQLite) and queries it
+./scripts/postgres.sh up                # PostgreSQL on 127.0.0.1:55432 (also enables its tests)
+cargo run --release --example history -- postgres
 cargo build --release --examples && ./scripts/delegated.sh ./target/release/examples/cgroups
 
 cargo bench --bench scaling             # workers vs. CPU-bound and I/O-bound jobs

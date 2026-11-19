@@ -1,0 +1,7 @@
+# Load every dashboard JSON file found in this folder at startup.
+apiVersion: 1
+providers:
+  - name: runtime
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

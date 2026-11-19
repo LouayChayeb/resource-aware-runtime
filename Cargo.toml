@@ -6,6 +6,8 @@ default-run = "runtime"
 
 [dependencies]
 libc = "0.2.191"
+postgres = "0.19.14"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 # Benchmarks are plain programs with their own main, not libtest benches.
 [[bench]]

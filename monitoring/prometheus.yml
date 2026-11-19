@@ -1,0 +1,11 @@
+# Prometheus reads (scrapes) the runtime's /metrics every 2 seconds and
+# keeps the history. Both run on the host network, so 127.0.0.1 is the
+# WSL machine itself.
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+scrape_configs:
+  - job_name: runtime
+    static_configs:
+      - targets: ["127.0.0.1:9898"]

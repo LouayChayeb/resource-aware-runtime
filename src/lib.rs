@@ -6,17 +6,20 @@
 //! - `measure`: per-job CPU and memory, run summaries
 //! - `memory`: arena, size-class and thread-cached allocators
 //! - `isolation`: process jobs with rlimits and cgroups
+//! - `store`: job history in SQLite or PostgreSQL
 
 pub mod exec;
 pub mod isolation;
 pub mod measure;
 pub mod memory;
+pub mod store;
 
 pub use exec::job::{JobId, JobReport, Outcome, Priority, Requirements, SubmitError};
-pub use exec::pool::{PoolConfig, WorkerPool};
+pub use exec::pool::{MetricsHandle, PoolConfig, WorkerPool};
 pub use exec::scheduler::{Fifo, PriorityAging, Scheduler, SkipAhead};
 pub use isolation::cgroup::{CgroupLimits, CgroupStats};
 pub use isolation::process::{ExitKind, ProcessLimits, ProcessReport, run_process};
+pub use measure::http::MetricsServer;
 pub use measure::resources::Usage;
 pub use measure::stats::{Percentiles, Summary};
 pub use memory::allocator::{RawAllocator, SystemAllocator};
@@ -24,6 +27,9 @@ pub use memory::arena::{Arena, scratch};
 pub use memory::size_class::SizeClassAllocator;
 pub use memory::thread_cache::{SharedSizeClasses, ThreadCache};
 pub use memory::trace::Trace;
+pub use store::postgres::PgStore;
+pub use store::sqlite::SqliteStore;
+pub use store::{HistoryStore, RunId};
 
 /// Every program that uses this crate (the demo, examples, benchmarks and
 /// tests) gets the counting allocator, so per-job memory numbers are real.

@@ -8,9 +8,11 @@ use std::time::Instant;
 use crate::exec::job::{Job, JobId, JobReport, Outcome, Requirements, SubmitError};
 use crate::exec::scheduler::{Fifo, Pending, Scheduler};
 use crate::isolation::process::{self, ProcessLimits};
+use crate::measure::metrics::{Gauges, Metrics};
 use crate::measure::resources::Meter;
 use crate::memory::arena;
 use std::process::Command;
+use std::sync::atomic::Ordering;
 
 /// How a pool is sized and what it is allowed to use.
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +52,35 @@ struct Shared {
     /// `submit` waits on this for room in the queue.
     space_free: Condvar,
     config: PoolConfig,
+    metrics: Metrics,
+}
+
+/// A cheap, cloneable view of a pool's metrics that other threads (such as
+/// the metrics HTTP server) can read while the pool runs, and after it shuts
+/// down.
+#[derive(Clone)]
+pub struct MetricsHandle {
+    shared: Arc<Shared>,
+}
+
+impl MetricsHandle {
+    pub fn metrics(&self) -> &Metrics {
+        &self.shared.metrics
+    }
+
+    /// All metrics in the Prometheus text format.
+    pub fn render(&self) -> String {
+        let gauges = {
+            let state = self.shared.state.lock().unwrap();
+            Gauges {
+                workers: self.shared.config.workers,
+                queued: state.scheduler.len(),
+                reserved_bytes: state.reserved,
+                budget_bytes: self.shared.config.memory_budget,
+            }
+        };
+        self.shared.metrics.render(gauges)
+    }
 }
 
 /// A fixed number of worker threads that take jobs from one bounded queue.
@@ -96,6 +127,7 @@ impl WorkerPool {
             job_ready: Condvar::new(),
             space_free: Condvar::new(),
             config,
+            metrics: Metrics::default(),
         });
         let (tx, rx) = mpsc::channel();
 
@@ -133,6 +165,20 @@ impl WorkerPool {
     /// Jobs waiting in the queue right now (not counting running ones).
     pub fn queued(&self) -> usize {
         self.shared.state.lock().unwrap().scheduler.len()
+    }
+
+    /// Reports of jobs that finished since the last call, without waiting.
+    /// Lets a long-running program save results as it goes; `shutdown`
+    /// returns whatever is left.
+    pub fn take_finished(&mut self) -> Vec<JobReport> {
+        self.reports.try_iter().collect()
+    }
+
+    /// A handle for reading this pool's metrics from any thread.
+    pub fn metrics_handle(&self) -> MetricsHandle {
+        MetricsHandle {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// Queue a job with no memory reservation. Blocks while the queue is full.
@@ -194,7 +240,9 @@ impl WorkerPool {
         block: bool,
     ) -> Result<JobId, SubmitError> {
         let config = self.shared.config;
+        let metrics = &self.shared.metrics;
         if requirements.memory > config.memory_budget {
+            metrics.rejected_too_large.fetch_add(1, Ordering::Relaxed);
             return Err(SubmitError::TooLarge {
                 requested: requirements.memory,
                 budget: config.memory_budget,
@@ -204,6 +252,7 @@ impl WorkerPool {
         let mut state = self.shared.state.lock().unwrap();
         while state.scheduler.len() >= config.queue_capacity {
             if !block {
+                metrics.rejected_queue_full.fetch_add(1, Ordering::Relaxed);
                 return Err(SubmitError::QueueFull);
             }
             state = self.shared.space_free.wait(state).unwrap();
@@ -218,6 +267,7 @@ impl WorkerPool {
             work,
         }));
         drop(state);
+        metrics.submitted.fetch_add(1, Ordering::Relaxed);
         self.shared.job_ready.notify_one();
         Ok(id)
     }
@@ -277,7 +327,10 @@ fn worker_loop(worker: usize, shared: Arc<Shared>, reports: Sender<JobReport>) {
             }
         };
 
+        let metrics = &shared.metrics;
         let waited = queued.submitted.elapsed();
+        metrics.wait.observe(waited);
+        metrics.running.fetch_add(1, Ordering::Relaxed);
         let Job {
             id,
             name,
@@ -298,6 +351,27 @@ fn worker_loop(worker: usize, shared: Arc<Shared>, reports: Sender<JobReport>) {
             (Ok(()), Some(p)) if !p.succeeded() => Outcome::Failed(p.describe()),
             (Ok(()), _) => Outcome::Completed,
         };
+
+        metrics.running.fetch_sub(1, Ordering::Relaxed);
+        metrics.run.observe(ran);
+        // A process job's worker thread only waits; the work's CPU time is
+        // the child's, from its report.
+        let cpu = match &process {
+            Some(p) => p.user_cpu + p.system_cpu,
+            None => usage.cpu,
+        };
+        metrics
+            .cpu_micros
+            .fetch_add(cpu.as_micros() as u64, Ordering::Relaxed);
+        metrics
+            .allocated_bytes
+            .fetch_add(usage.allocated, Ordering::Relaxed);
+        let finished = match outcome {
+            Outcome::Completed => &metrics.completed,
+            Outcome::Panicked(_) => &metrics.panicked,
+            Outcome::Failed(_) => &metrics.failed,
+        };
+        finished.fetch_add(1, Ordering::Relaxed);
 
         // Give the reservation back and wake every waiting worker: a job that
         // didn't fit before may fit now.
