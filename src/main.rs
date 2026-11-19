@@ -1,74 +1,45 @@
-use std::collections::VecDeque;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
-struct Job {
-    name: String,
-    work: Box<dyn FnOnce() + Send>,
-}
+use runtime::{Outcome, WorkerPool};
 
-struct Runtime {
-    queue: VecDeque<Job>,
-}
-
-impl Runtime {
-    fn new() -> Self {
-        Runtime {
-            queue: VecDeque::new(),
-        }
-    }
-    fn submit(&mut self, job: Job) {
-        self.queue.push_back(job);
-    }
-    fn run_all(&mut self) {
-        let mut handles = Vec::new();
-        while let Some(job) = self.queue.pop_front() {
-            let handle = std::thread::spawn(move || {
-            let start = Instant::now();
-            (job.work)();
-            let elapsed = start.elapsed();
-            println!("job {} took {:?}", job.name, elapsed);
-        
-    });
-    handles.push(handle);
-}
-for handle in handles {
-    handle.join().unwrap();
-}
-    }
-}
+const WORKERS: usize = 4;
+const JOBS: usize = 12;
+const JOB_TIME: Duration = Duration::from_millis(300);
 
 fn main() {
-    let mut rt = Runtime::new();
-    let job = Job {
-        name: String::from("say hello"),
-        work: Box::new(|| {
-            println!("hello from inside the job");
-            std::thread::sleep(std::time::Duration::from_secs(1));
+    let mut pool = WorkerPool::new(WORKERS);
+    let start = Instant::now();
 
-        }),
-        
-    };
-    rt.submit(job);
-    let job = Job {
-        name: String::from("say job"),
-        work: Box::new(|| {
-            println!("job");
-            std::thread::sleep(std::time::Duration::from_secs(1));
+    for i in 0..JOBS {
+        pool.submit(format!("sleep-{i}"), || thread::sleep(JOB_TIME));
+    }
+    pool.submit("crash", || panic!("this job fails on purpose"));
+    pool.submit("after-crash", || thread::sleep(JOB_TIME));
 
-        }),
-    };
-    rt.submit(job);
-    let job = Job {
-        name: String::from("say this is the third job"),
-        work: Box::new(|| {
-            println!("this is the third job");
-            std::thread::sleep(std::time::Duration::from_secs(1));
+    let reports = pool.shutdown();
+    let total = start.elapsed();
 
-        }),
-    };
-    rt.submit(job);
-    
-    let total = Instant::now();
-    rt.run_all();
-    println!("total: {:?}", total.elapsed());
+    println!();
+    println!(
+        "{:<4} {:<12} {:>6} {:>10} {:>10}  outcome",
+        "id", "name", "worker", "waited", "ran"
+    );
+    for r in &reports {
+        let outcome = match &r.outcome {
+            Outcome::Completed => "ok".to_string(),
+            Outcome::Panicked(msg) => format!("panicked: {msg}"),
+        };
+        println!(
+            "{:<4} {:<12} {:>6} {:>10.0?} {:>10.0?}  {outcome}",
+            r.id, r.name, r.worker, r.waited, r.ran
+        );
+    }
+
+    let sequential = JOB_TIME * (JOBS as u32 + 1);
+    println!();
+    println!(
+        "{} jobs on {WORKERS} workers: {total:.2?} (one at a time would take about {sequential:.2?})",
+        reports.len()
+    );
 }
