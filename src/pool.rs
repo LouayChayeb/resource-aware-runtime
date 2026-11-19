@@ -1,31 +1,57 @@
 use std::any::Any;
-use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use crate::job::{Job, JobId, JobReport, Outcome};
+use crate::job::{Job, JobId, JobReport, Outcome, Requirements, SubmitError};
 use crate::resources::Meter;
+use crate::scheduler::{Fifo, Pending, Scheduler};
 
-struct Queued {
-    job: Job,
-    submitted: Instant,
+/// How a pool is sized and what it is allowed to use.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolConfig {
+    /// Number of worker threads.
+    pub workers: usize,
+    /// Most jobs that can wait in the queue. When it is full, `submit` blocks
+    /// (backpressure) and `try_submit_with` refuses (admission control).
+    pub queue_capacity: usize,
+    /// Total bytes that running jobs may reserve at the same time.
+    pub memory_budget: u64,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        PoolConfig {
+            workers: thread::available_parallelism().map_or(4, |n| n.get()),
+            queue_capacity: 1024,
+            memory_budget: u64::MAX,
+        }
+    }
 }
 
 struct State {
-    queue: VecDeque<Queued>,
+    /// Waiting jobs. The policy decides which one a free worker starts.
+    scheduler: Box<dyn Scheduler>,
+    /// Memory reserved by the jobs that are running right now.
+    reserved: u64,
     shutting_down: bool,
 }
 
 /// Everything the workers share. Workers hold it through an `Arc`.
 struct Shared {
     state: Mutex<State>,
+    /// Workers wait on this for a job to arrive or for memory to be released.
     job_ready: Condvar,
+    /// `submit` waits on this for room in the queue.
+    space_free: Condvar,
+    config: PoolConfig,
 }
 
-/// A fixed number of worker threads that take jobs from one shared queue.
+/// A fixed number of worker threads that take jobs from one bounded queue.
+/// A scheduling policy picks which job starts next, and a job only starts when
+/// its memory reservation fits in the budget.
 pub struct WorkerPool {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
@@ -34,19 +60,43 @@ pub struct WorkerPool {
 }
 
 impl WorkerPool {
-    pub fn new(size: usize) -> Self {
-        assert!(size > 0, "a pool needs at least one worker");
+    /// A pool with `workers` threads and default limits.
+    pub fn new(workers: usize) -> Self {
+        Self::with_config(PoolConfig {
+            workers,
+            ..PoolConfig::default()
+        })
+    }
+
+    /// A pool that starts jobs in strict arrival order (`Fifo`).
+    pub fn with_config(config: PoolConfig) -> Self {
+        Self::with_scheduler(config, Box::new(Fifo::default()))
+    }
+
+    pub fn with_scheduler(config: PoolConfig, scheduler: Box<dyn Scheduler>) -> Self {
+        assert!(config.workers > 0, "a pool needs at least one worker");
+        assert!(
+            scheduler.is_empty(),
+            "the scheduler must start with no jobs"
+        );
+        assert!(
+            config.queue_capacity > 0,
+            "the queue needs room for one job"
+        );
 
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                queue: VecDeque::new(),
+                scheduler,
+                reserved: 0,
                 shutting_down: false,
             }),
             job_ready: Condvar::new(),
+            space_free: Condvar::new(),
+            config,
         });
         let (tx, rx) = mpsc::channel();
 
-        let workers = (0..size)
+        let workers = (0..config.workers)
             .map(|i| {
                 let shared = Arc::clone(&shared);
                 let tx = tx.clone();
@@ -69,25 +119,88 @@ impl WorkerPool {
         self.workers.len()
     }
 
-    /// Queue a job and wake one idle worker. Returns the job's id.
+    pub fn config(&self) -> PoolConfig {
+        self.shared.config
+    }
+
+    pub fn scheduler_name(&self) -> &'static str {
+        self.shared.state.lock().unwrap().scheduler.name()
+    }
+
+    /// Jobs waiting in the queue right now (not counting running ones).
+    pub fn queued(&self) -> usize {
+        self.shared.state.lock().unwrap().scheduler.len()
+    }
+
+    /// Queue a job with no memory reservation. Blocks while the queue is full.
     pub fn submit<F>(&mut self, name: impl Into<String>, work: F) -> JobId
     where
         F: FnOnce() + Send + 'static,
     {
+        self.enqueue(name.into(), Requirements::default(), Box::new(work), true)
+            .expect("a job with no reservation is never rejected when blocking")
+    }
+
+    /// Queue a job with requirements. Blocks while the queue is full.
+    pub fn submit_with<F>(
+        &mut self,
+        name: impl Into<String>,
+        requirements: Requirements,
+        work: F,
+    ) -> Result<JobId, SubmitError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.enqueue(name.into(), requirements, Box::new(work), true)
+    }
+
+    /// Like `submit_with`, but refuses instead of waiting when the queue is full.
+    pub fn try_submit_with<F>(
+        &mut self,
+        name: impl Into<String>,
+        requirements: Requirements,
+        work: F,
+    ) -> Result<JobId, SubmitError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.enqueue(name.into(), requirements, Box::new(work), false)
+    }
+
+    fn enqueue(
+        &mut self,
+        name: String,
+        requirements: Requirements,
+        work: crate::job::Work,
+        block: bool,
+    ) -> Result<JobId, SubmitError> {
+        let config = self.shared.config;
+        if requirements.memory > config.memory_budget {
+            return Err(SubmitError::TooLarge {
+                requested: requirements.memory,
+                budget: config.memory_budget,
+            });
+        }
+
+        let mut state = self.shared.state.lock().unwrap();
+        while state.scheduler.len() >= config.queue_capacity {
+            if !block {
+                return Err(SubmitError::QueueFull);
+            }
+            state = self.shared.space_free.wait(state).unwrap();
+        }
+
         let id = self.next_id;
         self.next_id += 1;
-
-        let job = Job {
+        state.scheduler.push(Pending::new(Job {
             id,
-            name: name.into(),
-            work: Box::new(work),
-        };
-        self.shared.state.lock().unwrap().queue.push_back(Queued {
-            job,
-            submitted: Instant::now(),
-        });
+            name,
+            requirements,
+            work,
+        }));
+        drop(state);
         self.shared.job_ready.notify_one();
-        id
+        Ok(id)
     }
 
     /// Run everything already queued, stop the workers, and return one report
@@ -117,26 +230,41 @@ impl Drop for WorkerPool {
 }
 
 fn worker_loop(worker: usize, shared: Arc<Shared>, reports: Sender<JobReport>) {
+    let budget = shared.config.memory_budget;
     loop {
         // Hold the lock only long enough to take a job. It is released at the
         // end of this block, before the job runs.
         let queued = {
             let mut state = shared.state.lock().unwrap();
             loop {
-                if let Some(queued) = state.queue.pop_front() {
-                    break queued;
+                // The policy picks a job that fits the free memory, or none.
+                // When it picks none, a running job will release memory and
+                // wake us. Every policy picks something once nothing is
+                // running, because jobs bigger than the budget are rejected
+                // at submit.
+                let free = budget - state.reserved;
+                if let Some(picked) = state.scheduler.pick(free, Instant::now()) {
+                    state.reserved += picked.job.requirements.memory;
+                    shared.space_free.notify_one();
+                    break picked;
                 }
-                if state.shutting_down {
+                if state.scheduler.is_empty() && state.shutting_down {
                     return;
                 }
-                // Sleep until `submit` or `shutdown` calls notify. `wait` releases
-                // the lock while sleeping and takes it back on wake-up.
+                // Sleep until a job arrives, memory is released, or shutdown.
+                // `wait` releases the lock while sleeping and takes it back on
+                // wake-up.
                 state = shared.job_ready.wait(state).unwrap();
             }
         };
 
         let waited = queued.submitted.elapsed();
-        let Job { id, name, work } = queued.job;
+        let Job {
+            id,
+            name,
+            requirements,
+            work,
+        } = queued.job;
 
         let start = Instant::now();
         let meter = Meter::start();
@@ -148,11 +276,19 @@ fn worker_loop(worker: usize, shared: Arc<Shared>, reports: Sender<JobReport>) {
             Err(payload) => Outcome::Panicked(panic_message(&*payload)),
         };
 
+        // Give the reservation back and wake every waiting worker: a job that
+        // didn't fit before may fit now.
+        if requirements.memory > 0 {
+            shared.state.lock().unwrap().reserved -= requirements.memory;
+            shared.job_ready.notify_all();
+        }
+
         // Sending only fails if the pool is gone; then nobody wants the report.
         let _ = reports.send(JobReport {
             id,
             name,
             worker,
+            requirements,
             waited,
             ran,
             usage,

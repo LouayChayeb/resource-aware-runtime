@@ -47,9 +47,17 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 
 ## 4. Resources and scheduling
 
-- [ ] **Scheduling policies**: FIFO, priority, round robin, fair share, work stealing
-- [ ] **Admission control**: refusing work you can't handle
-- [ ] **Backpressure**: slowing producers down when queues grow
+- [ ] **Scheduling policies**: FIFO, priority, round robin, fair share, work stealing. Where: `src/scheduler.rs` has FIFO, skip-ahead and priority.
+- [ ] **Trait objects for swappable policies**: one interface, several implementations. Where: `trait Scheduler`, `Box<dyn Scheduler>` in `src/pool.rs`.
+- [ ] **Starvation and aging**: a job that is always passed over never runs, so waiting raises its priority. Where: `max_skips` in `SkipAhead`, `effective_priority` in `PriorityAging`.
+- [ ] **Backfilling**: start a smaller job that fits while a big one waits for room. Where: `SkipAhead::pick`.
+- [ ] **Fairness vs. throughput vs. latency trade-offs**. Where: `src/bin/scheduling.rs`.
+- [ ] **Admission control**: refusing work you can't handle. Where: `try_submit_with` and `SubmitError` in `src/pool.rs` and `src/job.rs`.
+- [ ] **Backpressure**: slowing producers down when queues grow. Where: the `space_free` wait in `WorkerPool::enqueue`.
+- [ ] **Bounded vs. unbounded queues**: why an unbounded queue just moves the problem into memory. Where: `PoolConfig::queue_capacity`.
+- [ ] **Resource reservation and budgets**: a job starts only if what it declared fits. Where: `reserved` and `memory_budget` in `worker_loop`.
+- [ ] **Head-of-line blocking**: one big job at the front makes small jobs behind it wait. Where: the strict FIFO check in `worker_loop`.
+- [ ] **Declared vs. actual usage**: reservations are promises, so check them. Where: `JobReport::exceeded_reservation`.
 - [ ] **Resource accounting**: tracking CPU time and memory per job
 - [ ] **cgroups v2 and the OOM killer**: Linux enforcing CPU and memory limits
 
