@@ -144,3 +144,49 @@ fn the_runner_finishes_everything_retrying_flaky_jobs() {
     assert_eq!((broken.state.as_str(), broken.attempts), ("failed", 3));
     assert_eq!(broken.last_error.as_deref(), Some("exited with code 2"));
 }
+
+#[test]
+fn a_running_runner_recovers_jobs_of_a_runner_that_dies_later() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let path = temp_queue("late-death");
+    let q = DurableQueue::open(&path, 3).unwrap();
+    let stop = AtomicBool::new(false);
+    thread::scope(|s| {
+        let runner = s.spawn(|| {
+            let mut pool = WorkerPool::new(2);
+            let stats = runtime::store::runner::serve_queue(
+                &q,
+                &mut pool,
+                4,
+                &|| stop.load(Ordering::SeqCst),
+                false,
+                &mut |_| {},
+            )
+            .unwrap();
+            pool.shutdown();
+            stats
+        });
+        // After the runner started: another runner claims two jobs and dies.
+        let other = DurableQueue::open(&path, 3).unwrap();
+        other.enqueue("orphan 1", &sh("true")).unwrap();
+        other.enqueue("orphan 2", &sh("true")).unwrap();
+        // Take them before the running runner does (it may already have).
+        let taken = other.claim_for(2, dead_pid()).unwrap().len();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut all_done = false;
+        while !all_done && Instant::now() < deadline {
+            all_done = q.entries().unwrap().iter().all(|e| e.state == "done");
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Stop the runner before any assertion, so a failure ends the test
+        // instead of leaving the runner thread waiting forever.
+        stop.store(true, Ordering::SeqCst);
+        let stats = runner.join().unwrap();
+        assert!(all_done, "orphans never recovered: {stats:?}");
+        assert_eq!(stats.recovered, taken, "{stats:?}");
+        assert_eq!(stats.succeeded, 2);
+    });
+}

@@ -93,6 +93,10 @@ pub trait JobQueue: Send + Sync {
     }
     /// Number of jobs per state, sorted by state.
     fn counts(&self) -> StoreResult<Vec<(String, u64)>>;
+    /// Every job, oldest first.
+    fn entries(&self) -> StoreResult<Vec<QueueEntry>>;
+    /// One job, if it exists.
+    fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>>;
 }
 
 /// A job handed out by `claim`.
@@ -361,5 +365,29 @@ impl JobQueue for DurableQueue {
     }
     fn counts(&self) -> StoreResult<Vec<(String, u64)>> {
         DurableQueue::counts(self)
+    }
+    fn entries(&self) -> StoreResult<Vec<QueueEntry>> {
+        DurableQueue::entries(self)
+    }
+    fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT id, name, state, attempts, last_error FROM jobs WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(QueueEntry {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    state: r.get(2)?,
+                    attempts: r.get::<_, i64>(3)? as u32,
+                    last_error: r.get(4)?,
+                })
+            },
+        );
+        match row {
+            Ok(entry) => Ok(Some(entry)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 }

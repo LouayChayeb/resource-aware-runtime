@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use postgres::{Client, NoTls};
 
 use super::StoreResult;
-use super::queue::{ClaimedJob, JobQueue, ProcessSpec};
+use super::queue::{ClaimedJob, JobQueue, ProcessSpec, QueueEntry};
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
 
@@ -240,6 +240,22 @@ impl JobQueue for PgQueue {
         Some(self.lease / 3)
     }
 
+    fn entries(&self) -> StoreResult<Vec<QueueEntry>> {
+        let rows = self.client.lock().unwrap().query(
+            "SELECT id, name, state, attempts, last_error FROM queue_jobs ORDER BY id",
+            &[],
+        )?;
+        Ok(rows.iter().map(entry_from_row).collect())
+    }
+
+    fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>> {
+        let row = self.client.lock().unwrap().query_opt(
+            "SELECT id, name, state, attempts, last_error FROM queue_jobs WHERE id = $1",
+            &[&id],
+        )?;
+        Ok(row.as_ref().map(entry_from_row))
+    }
+
     fn counts(&self) -> StoreResult<Vec<(String, u64)>> {
         let rows = self.client.lock().unwrap().query(
             "SELECT state, COUNT(*) FROM queue_jobs GROUP BY state ORDER BY state",
@@ -249,5 +265,15 @@ impl JobQueue for PgQueue {
             .iter()
             .map(|r| (r.get(0), r.get::<_, i64>(1) as u64))
             .collect())
+    }
+}
+
+fn entry_from_row(r: &postgres::Row) -> QueueEntry {
+    QueueEntry {
+        id: r.get(0),
+        name: r.get(1),
+        state: r.get(2),
+        attempts: r.get::<_, i32>(3) as u32,
+        last_error: r.get(4),
     }
 }

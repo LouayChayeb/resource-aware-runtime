@@ -27,17 +27,36 @@ use crate::exec::pool::{MetricsHandle, WorkerPool};
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
 use crate::measure::http::{HttpServer, Request, Response, metrics_route};
-use crate::store::queue::{DurableQueue, ProcessSpec, QueueEntry};
+use crate::store::pg_queue::PgQueue;
+use crate::store::postgres::PgStore;
+use crate::store::queue::{DurableQueue, JobQueue, ProcessSpec, QueueEntry};
 use crate::store::runner::{RunnerStats, serve_queue};
 use crate::store::sqlite::SqliteStore;
 use crate::store::{HistoryStore, StoreResult};
+
+/// Where the queue and the history live.
+#[derive(Debug, Clone)]
+pub enum Backend {
+    /// Two SQLite files: one service on one machine.
+    Sqlite {
+        queue_path: PathBuf,
+        history_path: PathBuf,
+    },
+    /// A PostgreSQL schema: any number of services, on any machines, share
+    /// one queue. A service that stops renewing its leases (crash, network
+    /// cut) loses its jobs to the others after `lease`.
+    Postgres {
+        url: String,
+        schema: String,
+        lease: Duration,
+    },
+}
 
 #[derive(Debug, Clone)]
 pub struct ServiceConfig {
     /// Where the API listens, e.g. "127.0.0.1:7878" (port 0: any free port).
     pub listen: String,
-    pub queue_path: PathBuf,
-    pub history_path: PathBuf,
+    pub backend: Backend,
     pub workers: usize,
     /// Tries per job before it is marked failed.
     pub max_attempts: u32,
@@ -112,8 +131,19 @@ pub struct Service {
 
 impl Service {
     pub fn start(config: ServiceConfig) -> StoreResult<Service> {
-        let queue = Arc::new(DurableQueue::open(&config.queue_path, config.max_attempts)?);
-        let history = SqliteStore::open(&config.history_path)?;
+        let (queue, history): (Arc<dyn JobQueue>, Box<dyn HistoryStore>) = match &config.backend {
+            Backend::Sqlite {
+                queue_path,
+                history_path,
+            } => (
+                Arc::new(DurableQueue::open(queue_path, config.max_attempts)?),
+                Box::new(SqliteStore::open(history_path)?),
+            ),
+            Backend::Postgres { url, schema, lease } => (
+                Arc::new(PgQueue::connect(url, schema, *lease, config.max_attempts)?),
+                Box::new(PgStore::connect(url, schema)?),
+            ),
+        };
         let mut pool = WorkerPool::new(config.workers);
         let metrics = pool.metrics_handle();
         let run = history.start_run(config.workers, pool.scheduler_name(), "raed")?;
@@ -145,7 +175,7 @@ impl Service {
         let http = {
             let stop = Arc::clone(&stop);
             HttpServer::start(&config.listen, move |req| {
-                route(req, &queue, &metrics, &stop)
+                route(req, &*queue, &metrics, &stop)
             })?
         };
 
@@ -180,7 +210,7 @@ impl Service {
 
 fn route(
     req: &Request,
-    queue: &DurableQueue,
+    queue: &dyn JobQueue,
     metrics: &MetricsHandle,
     stop: &AtomicBool,
 ) -> Response {
@@ -199,13 +229,10 @@ fn route(
             .map(|e| Response::json(200, &e.into_iter().map(JobView::from).collect::<Vec<_>>())),
         ("GET", _) if path.starts_with("/jobs/") => match path["/jobs/".len()..].parse::<i64>() {
             Err(_) => Ok(Response::text(400, "job id must be a number\n")),
-            Ok(id) => queue.entries().map(|entries| {
-                entries
-                    .into_iter()
-                    .find(|e| e.id == id)
-                    .map_or_else(Response::not_found, |e| {
-                        Response::json(200, &JobView::from(e))
-                    })
+            Ok(id) => queue.entry(id).map(|entry| {
+                entry.map_or_else(Response::not_found, |e| {
+                    Response::json(200, &JobView::from(e))
+                })
             }),
         },
         ("GET", _) => Ok(Response::not_found()),
@@ -214,7 +241,7 @@ fn route(
     result.unwrap_or_else(|e| Response::text(500, format!("{e}\n")))
 }
 
-fn submit(body: &[u8], queue: &DurableQueue) -> StoreResult<Response> {
+fn submit(body: &[u8], queue: &dyn JobQueue) -> StoreResult<Response> {
     let job: SubmitJob = match serde_json::from_slice(body) {
         Ok(job) => job,
         Err(e) => return Ok(Response::text(400, format!("invalid job: {e}\n"))),

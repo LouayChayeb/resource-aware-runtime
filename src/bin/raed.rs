@@ -1,7 +1,11 @@
 //! raed: the runtime daemon. Accepts process jobs over HTTP, keeps them in a
 //! durable queue, runs them on a worker pool and records every result.
 //!
-//!   cargo run --release --bin raed -- [--listen 127.0.0.1:7878] [--data DIR] [--workers N]
+//!   cargo run --release --bin raed -- [--listen 127.0.0.1:7878] [--workers N]
+//!         [--data DIR]                       SQLite files in DIR (default ./raed-data)
+//!         [--postgres URL [--schema NAME] [--lease-secs S]]
+//!                                            PostgreSQL instead: several raed processes
+//!                                            can share one queue
 //!
 //! Then, from another terminal:
 //!
@@ -17,7 +21,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
-use runtime::service::{Service, ServiceConfig, stop_on_signals};
+use runtime::service::{Backend, Service, ServiceConfig, stop_on_signals};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,12 +30,28 @@ fn main() {
             .position(|a| a == name)
             .and_then(|i| args.get(i + 1).cloned())
     };
-    let data = PathBuf::from(option("--data").unwrap_or_else(|| "raed-data".into()));
-    std::fs::create_dir_all(&data).expect("cannot create the data directory");
+    let (backend, where_) = match option("--postgres") {
+        Some(url) => {
+            let schema = option("--schema").unwrap_or_else(|| "raed".into());
+            let lease = option("--lease-secs").map_or(30, |s| s.parse().expect("--lease-secs"));
+            let where_ = format!("PostgreSQL schema {schema}, lease {lease} s");
+            let lease = Duration::from_secs(lease);
+            (Backend::Postgres { url, schema, lease }, where_)
+        }
+        None => {
+            let data = PathBuf::from(option("--data").unwrap_or_else(|| "raed-data".into()));
+            std::fs::create_dir_all(&data).expect("cannot create the data directory");
+            let where_ = format!("SQLite files in {}", data.display());
+            let backend = Backend::Sqlite {
+                queue_path: data.join("queue.db"),
+                history_path: data.join("history.db"),
+            };
+            (backend, where_)
+        }
+    };
     let config = ServiceConfig {
         listen: option("--listen").unwrap_or_else(|| "127.0.0.1:7878".into()),
-        queue_path: data.join("queue.db"),
-        history_path: data.join("history.db"),
+        backend,
         workers: option("--workers").map_or(4, |w| w.parse().expect("--workers must be a number")),
         max_attempts: 3,
     };
@@ -45,10 +65,9 @@ fn main() {
         }
     };
     println!(
-        "raed listening on http://{} with {} workers, data in {}",
+        "raed listening on http://{} with {} workers, data: {where_}",
         service.addr(),
-        config.workers,
-        data.display()
+        config.workers
     );
 
     while !stop.load(Ordering::SeqCst) {
@@ -58,7 +77,7 @@ fn main() {
     service.stop();
     match service.wait() {
         Ok(stats) => println!(
-            "raed: stopped. {} jobs succeeded, {} failed attempts, {} recovered at start",
+            "raed: stopped. {} jobs succeeded, {} failed attempts, {} recovered",
             stats.succeeded, stats.failed_attempts, stats.recovered
         ),
         Err(e) => {

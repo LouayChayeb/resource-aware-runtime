@@ -3,8 +3,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use runtime::measure::http::{get, post};
-use runtime::service::{JobView, Service, ServiceConfig};
-use runtime::{HistoryStore, SqliteStore};
+use runtime::service::{Backend, JobView, Service, ServiceConfig};
+use runtime::store::postgres::database_url;
+use runtime::{HistoryStore, PgStore, SqliteStore};
 
 fn config(name: &str) -> ServiceConfig {
     let dir: PathBuf =
@@ -13,10 +14,19 @@ fn config(name: &str) -> ServiceConfig {
     std::fs::create_dir_all(&dir).unwrap();
     ServiceConfig {
         listen: "127.0.0.1:0".into(),
-        queue_path: dir.join("queue.db"),
-        history_path: dir.join("history.db"),
+        backend: Backend::Sqlite {
+            queue_path: dir.join("queue.db"),
+            history_path: dir.join("history.db"),
+        },
         workers: 2,
         max_attempts: 2,
+    }
+}
+
+fn history_path(cfg: &ServiceConfig) -> PathBuf {
+    match &cfg.backend {
+        Backend::Sqlite { history_path, .. } => history_path.clone(),
+        Backend::Postgres { .. } => unreachable!(),
     }
 }
 
@@ -94,7 +104,7 @@ fn jobs_submitted_over_http_run_and_are_recorded() {
     assert_eq!((stats.succeeded, stats.failed_attempts), (5, 2));
 
     // Every attempt is in the history database.
-    let history = SqliteStore::open(&cfg.history_path).unwrap();
+    let history = SqliteStore::open(history_path(&cfg)).unwrap();
     let run = history.runs().unwrap()[0].0;
     assert_eq!(
         history.outcome_counts(run).unwrap(),
@@ -140,4 +150,57 @@ fn stopping_lets_running_jobs_finish_and_keeps_queued_ones() {
     assert!(all.iter().all(|j| j.state == "done"), "{all:?}");
     again.stop();
     again.wait().unwrap();
+}
+
+/// Two services on one PostgreSQL schema: jobs submitted to one are shared
+/// out between both. Needs ./scripts/postgres.sh up; skips without it.
+#[test]
+fn two_services_share_one_postgres_queue() {
+    let url = database_url();
+    let schema = format!("svc_{}", std::process::id());
+    let pg = |listen: &str| ServiceConfig {
+        listen: listen.into(),
+        backend: Backend::Postgres {
+            url: url.clone(),
+            schema: schema.clone(),
+            lease: Duration::from_secs(30),
+        },
+        workers: 2,
+        max_attempts: 2,
+    };
+    let a = match Service::start(pg("127.0.0.1:0")) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL ({e}); start it with ./scripts/postgres.sh up");
+            return;
+        }
+    };
+    let b = Service::start(pg("127.0.0.1:0")).unwrap();
+
+    // Everything goes to ;  only learns about the jobs through the queue.
+    for i in 0..20 {
+        let body = format!(r#"{{"name":"job {i}","program":"sleep","args":["0.05"]}}"#);
+        assert_eq!(
+            post(a.addr(), "/jobs", &body).unwrap().0,
+            "HTTP/1.1 201 Created"
+        );
+    }
+    let all = wait_until_settled(&b); // b sees the shared queue too
+    assert_eq!(all.len(), 20);
+    assert!(all.iter().all(|j| j.state == "done"));
+
+    a.stop();
+    b.stop();
+    let (sa, sb) = (a.wait().unwrap(), b.wait().unwrap());
+    assert_eq!(sa.succeeded + sb.succeeded, 20);
+    assert!(
+        sa.succeeded > 0 && sb.succeeded > 0,
+        "both ran jobs: {sa:?} {sb:?}"
+    );
+
+    let history = PgStore::connect(&url, &schema).unwrap();
+    let runs = history.runs().unwrap();
+    assert_eq!(runs.len(), 2, "one run per service");
+    assert_eq!(runs.iter().map(|r| r.2).sum::<u64>(), 20);
+    history.drop_schema().unwrap();
 }

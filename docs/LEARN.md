@@ -143,6 +143,8 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **`FOR UPDATE SKIP LOCKED`**: many runners pulling from one table without waiting for each other. Where: `PgQueue::claim` in `src/store/pg_queue.rs`.
 - [ ] **Leases and heartbeats**: ownership that expires unless renewed, for runners on other machines. Where: `lease_until`, `PgQueue::heartbeat`, `run_queue`.
 - [ ] **Fencing**: a runner that lost its lease can't overwrite the new owner's result. Where: `WHERE runner = $2` in `PgQueue::complete`, test `a_runner_that_lost_its_lease_cannot_complete_the_job`.
+- [ ] **Scaling out**: several service instances on one shared queue; when one dies, the others take its jobs once its leases expire. Where: `Backend::Postgres` in `src/service.rs`, test `two_services_share_one_postgres_queue`.
+- [ ] **Recovery must be continuous, not only at startup**: a runner keeps looking for jobs abandoned by runners that die later. Where: `recover_every` in `serve_queue`, test `a_running_runner_recovers_jobs_of_a_runner_that_dies_later`.
 - [ ] **Slow vs. dead is undecidable from outside**: why leases trade correctness for availability. Where: the module comment in `src/store/pg_queue.rs`.
 - [ ] **Metrics**: Prometheus counters, gauges and histograms; Grafana dashboards. Where: `src/measure/metrics.rs`.
 - [ ] **Counter vs. gauge vs. histogram**: what each one can answer, and why a counter is graphed as a rate. Where: `Metrics` in `src/measure/metrics.rs`.

@@ -53,9 +53,17 @@ pub fn serve_queue(
     // Pool job id -> queue job id.
     let mut running: HashMap<JobId, i64> = HashMap::new();
     let mut last_heartbeat = Instant::now();
+    // Other runners can die at any time, not only before this one starts, so
+    // a long-running runner keeps looking for their abandoned jobs.
+    let recover_every = queue.heartbeat_interval().unwrap_or(Duration::from_secs(1));
+    let mut last_recover = Instant::now();
 
     loop {
         let stopping = stop();
+        if !stopping && last_recover.elapsed() >= recover_every {
+            stats.recovered += queue.recover()?;
+            last_recover = Instant::now();
+        }
         if !stopping && running.len() < in_flight {
             for job in queue.claim(in_flight - running.len())? {
                 let name = format!("{} (attempt {})", job.name, job.attempt);

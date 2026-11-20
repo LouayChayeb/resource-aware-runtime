@@ -70,6 +70,16 @@ curl localhost:7878/metrics             # Prometheus metrics
 ```
 
 Ctrl+C (or SIGTERM) stops it gracefully: running jobs finish, queued jobs stay for the next start.
+
+Several instances can share one queue through PostgreSQL; if one dies, the others take over its
+jobs once its leases expire:
+
+```bash
+./scripts/postgres.sh up
+URL=postgresql://postgres@127.0.0.1:55432/postgres
+cargo run --release --bin raed -- --listen 127.0.0.1:7878 --postgres $URL --lease-secs 5
+cargo run --release --bin raed -- --listen 127.0.0.1:7879 --postgres $URL --lease-secs 5
+```
 Limits in `POST /jobs`: `memory_bytes`, `cpu_seconds`, `timeout_ms`, `cgroup_memory_bytes`,
 `cgroup_cpu_percent`, `cgroup_max_pids` (cgroup limits need `./scripts/delegated.sh`).
 
