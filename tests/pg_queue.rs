@@ -1,0 +1,175 @@
+//! The PostgreSQL job queue. Needs the local server (./scripts/postgres.sh up);
+//! without it every test prints why and passes without checking.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use runtime::store::postgres::database_url;
+use runtime::{JobQueue, PgQueue, ProcessSpec, WorkerPool, run_queue};
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+/// A fresh schema name per test, dropped again by `Cleanup`.
+struct Cleanup(String);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Ok(mut c) = postgres::Client::connect(&database_url(), postgres::NoTls) {
+            let _ = c.batch_execute(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.0));
+        }
+    }
+}
+
+fn schema() -> Option<Cleanup> {
+    let name = format!(
+        "qtest_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    match PgQueue::connect(&database_url(), &name, Duration::from_secs(30), 3) {
+        Ok(_) => Some(Cleanup(name)),
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL ({e}); start it with ./scripts/postgres.sh up");
+            None
+        }
+    }
+}
+
+fn queue(schema: &Cleanup, lease: Duration) -> PgQueue {
+    PgQueue::connect(&database_url(), &schema.0, lease, 3).unwrap()
+}
+
+fn sh(script: &str) -> ProcessSpec {
+    ProcessSpec::new("sh").arg("-c").arg(script)
+}
+
+#[test]
+fn concurrent_runners_never_claim_the_same_job() {
+    let Some(s) = schema() else { return };
+    let q = queue(&s, Duration::from_secs(30));
+    for i in 0..400 {
+        q.enqueue(&format!("job {i}"), &sh("true")).unwrap();
+    }
+    let claimed: Vec<i64> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let s = &s;
+                scope.spawn(move || {
+                    let q = queue(s, Duration::from_secs(30));
+                    let mut mine = Vec::new();
+                    loop {
+                        let batch = q.claim(7).unwrap();
+                        if batch.is_empty() {
+                            return mine;
+                        }
+                        mine.extend(batch.iter().map(|j| j.id));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert_eq!(claimed.len(), 400);
+    assert_eq!(
+        claimed.iter().collect::<HashSet<_>>().len(),
+        400,
+        "a job was claimed twice"
+    );
+}
+
+#[test]
+fn an_expired_lease_is_recovered_and_a_live_one_is_not() {
+    let Some(s) = schema() else { return };
+    let runner = queue(&s, Duration::from_millis(800));
+    let other = queue(&s, Duration::from_secs(30));
+    let id = runner.enqueue("job", &sh("true")).unwrap();
+    runner.claim(1).unwrap();
+
+    assert_eq!(other.recover().unwrap(), 0, "lease still valid");
+    thread::sleep(Duration::from_millis(1000));
+    assert_eq!(other.recover().unwrap(), 1, "lease expired");
+    let (state, attempts, error) = other.state_of(id).unwrap().unwrap();
+    assert_eq!((state.as_str(), attempts), ("queued", 1));
+    assert!(error.unwrap().contains("expired"));
+}
+
+#[test]
+fn heartbeats_keep_a_lease_alive() {
+    let Some(s) = schema() else { return };
+    let runner = queue(&s, Duration::from_millis(600));
+    let other = queue(&s, Duration::from_secs(30));
+    let id = runner.enqueue("long job", &sh("true")).unwrap();
+    runner.claim(1).unwrap();
+    // 1.5 s in total, far past the 0.6 s lease, but renewed every 0.25 s.
+    for _ in 0..6 {
+        thread::sleep(Duration::from_millis(250));
+        runner.heartbeat(&[id]).unwrap();
+    }
+    assert_eq!(other.recover().unwrap(), 0);
+    assert!(runner.complete(id, None).unwrap());
+}
+
+#[test]
+fn a_runner_that_lost_its_lease_cannot_complete_the_job() {
+    let Some(s) = schema() else { return };
+    let slow = queue(&s, Duration::from_millis(300));
+    let fast = queue(&s, Duration::from_secs(30));
+    let id = slow.enqueue("job", &sh("true")).unwrap();
+    slow.claim(1).unwrap();
+
+    // The slow runner stalls; its lease runs out and the job moves on.
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(fast.recover().unwrap(), 1);
+    let taken = fast.claim(1).unwrap();
+    assert_eq!((taken[0].id, taken[0].attempt), (id, 2));
+
+    assert!(
+        !slow.complete(id, None).unwrap(),
+        "stale owner is fenced off"
+    );
+    assert!(fast.complete(id, None).unwrap());
+    assert_eq!(fast.state_of(id).unwrap().unwrap().0, "done");
+}
+
+#[test]
+fn two_runners_share_one_queue() {
+    let Some(s) = schema() else { return };
+    let q = queue(&s, Duration::from_secs(30));
+    for i in 0..30 {
+        q.enqueue(&format!("job {i}"), &sh("sleep 0.02")).unwrap();
+    }
+    q.enqueue("broken", &sh("exit 3")).unwrap();
+
+    let stats: Vec<_> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let s = &s;
+                scope.spawn(move || {
+                    let q = queue(s, Duration::from_secs(30));
+                    let mut pool = WorkerPool::new(3);
+                    let stats = run_queue(&q, &mut pool, 4).unwrap();
+                    pool.shutdown();
+                    stats
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let succeeded: usize = stats.iter().map(|s| s.succeeded).sum();
+    let failed: usize = stats.iter().map(|s| s.failed_attempts).sum();
+    assert_eq!(succeeded, 30);
+    assert_eq!(failed, 3, "broken job tried 3 times in total");
+    assert!(
+        stats.iter().all(|s| s.succeeded > 0),
+        "both runners did work: {stats:?}"
+    );
+    assert_eq!(
+        q.counts().unwrap(),
+        [("done".to_string(), 30), ("failed".to_string(), 1)]
+    );
+}

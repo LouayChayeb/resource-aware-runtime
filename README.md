@@ -36,8 +36,9 @@ src/
     mod.rs           HistoryStore trait, shared row types
     sqlite.rs        SQLite: a file, no server
     postgres.rs      PostgreSQL: a server, many concurrent writers
-    queue.rs         durable queue of process jobs (SQLite): claims, retries, crash recovery
-    runner.rs        feeds the durable queue into the worker pool
+    queue.rs         JobQueue trait; durable queue in SQLite: claims, retries, crash recovery
+    pg_queue.rs      durable queue in PostgreSQL: SKIP LOCKED, leases, fencing
+    runner.rs        feeds any JobQueue into the worker pool, renewing leases
   sync/            concurrency building blocks
     mod.rs           CachePadded: one value per cache line
     ring.rs          RingQueue: lock-free bounded multi-producer, multi-consumer queue

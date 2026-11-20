@@ -1,0 +1,253 @@
+//! The durable job queue on PostgreSQL: runners on many machines can share
+//! one queue.
+//!
+//! Two things change compared to the SQLite queue:
+//!
+//! - **`FOR UPDATE SKIP LOCKED`.** A claim locks the rows it picks. Another
+//!   runner claiming at the same moment *skips* locked rows instead of waiting
+//!   for them, so many runners can pull jobs at full speed without blocking
+//!   each other and without ever getting the same job.
+//!
+//! - **Leases instead of process ids.** A process id means nothing on another
+//!   machine, so a claim is valid until `lease_until`. A live runner keeps
+//!   pushing that time forward (`heartbeat`). If it stops (crash, network
+//!   cut, frozen machine), the lease expires and `recover` hands the job to
+//!   someone else.
+//!
+//!   A runner that was only *slow* may come back after its lease expired and
+//!   try to complete a job another runner now owns. `complete` only accepts
+//!   the current owner (`WHERE runner = $me`), so the stale result is
+//!   rejected. That check is called fencing. The job still ran twice:
+//!   at-least-once, as with every queue.
+
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use postgres::{Client, NoTls};
+
+use super::StoreResult;
+use super::queue::{ClaimedJob, JobQueue, ProcessSpec};
+use crate::isolation::cgroup::CgroupLimits;
+use crate::isolation::process::ProcessLimits;
+
+const MIGRATION_LOCK: i64 = 0x5241_455f_5155_4555; // "RAE_QUEU"
+
+const MIGRATIONS: &[&str] = &[
+    // 1: the queue
+    "CREATE TABLE queue_jobs (
+        id              BIGSERIAL PRIMARY KEY,
+        name            TEXT      NOT NULL,
+        program         TEXT      NOT NULL,
+        args            TEXT[]    NOT NULL,
+        memory          BIGINT,
+        cpu_seconds     BIGINT,
+        wall_timeout_ms BIGINT,
+        cg_memory_max   BIGINT,
+        cg_cpu_percent  BIGINT,
+        cg_max_pids     BIGINT,
+        state           TEXT      NOT NULL DEFAULT 'queued'
+                        CHECK (state IN ('queued', 'running', 'done', 'failed')),
+        attempts        INT       NOT NULL DEFAULT 0,
+        runner          TEXT,
+        lease_until     TIMESTAMPTZ,
+        last_error      TEXT
+    );
+    CREATE INDEX queue_jobs_by_state ON queue_jobs(state, id);",
+];
+
+pub struct PgQueue {
+    client: Mutex<Client>,
+    /// Unique per queue handle: machine, process, and time it was created.
+    runner: String,
+    lease: Duration,
+    max_attempts: u32,
+}
+
+fn opt_i64(v: Option<u64>) -> Option<i64> {
+    v.map(|v| v as i64)
+}
+
+impl PgQueue {
+    /// Connects and works inside `schema` (created if needed; same naming
+    /// rules as `PgStore`). Claims last `lease` unless renewed.
+    pub fn connect(
+        url: &str,
+        schema: &str,
+        lease: Duration,
+        max_attempts: u32,
+    ) -> StoreResult<Self> {
+        let valid = !schema.is_empty()
+            && schema
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !valid {
+            return Err(format!("invalid schema name {schema:?}").into());
+        }
+        let mut client = Client::connect(url, NoTls)?;
+        client.batch_execute(&format!("SET search_path TO {schema}"))?;
+        let mut tx = client.transaction()?;
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])?;
+        tx.batch_execute(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {schema};
+             CREATE TABLE IF NOT EXISTS queue_migrations (version INT PRIMARY KEY);"
+        ))?;
+        let version: i32 = tx
+            .query_one(
+                "SELECT COALESCE(MAX(version), 0) FROM queue_migrations",
+                &[],
+            )?
+            .get(0);
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+            tx.batch_execute(sql)?;
+            tx.execute(
+                "INSERT INTO queue_migrations VALUES ($1)",
+                &[&(i as i32 + 1)],
+            )?;
+        }
+        tx.commit()?;
+
+        let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        Ok(PgQueue {
+            client: Mutex::new(client),
+            runner: format!("{}:{}:{nanos}", host.trim(), std::process::id()),
+            lease,
+            max_attempts,
+        })
+    }
+
+    pub fn runner(&self) -> &str {
+        &self.runner
+    }
+
+    /// State and attempts of one job, for inspection.
+    pub fn state_of(&self, id: i64) -> StoreResult<Option<(String, u32, Option<String>)>> {
+        let row = self.client.lock().unwrap().query_opt(
+            "SELECT state, attempts, last_error FROM queue_jobs WHERE id = $1",
+            &[&id],
+        )?;
+        Ok(row.map(|r| (r.get(0), r.get::<_, i32>(1) as u32, r.get(2))))
+    }
+}
+
+impl JobQueue for PgQueue {
+    fn backend(&self) -> &'static str {
+        "postgres"
+    }
+
+    fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64> {
+        let l = &spec.limits;
+        let row = self.client.lock().unwrap().query_one(
+            "INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
+                                     cg_memory_max, cg_cpu_percent, cg_max_pids)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+            &[
+                &name,
+                &spec.program,
+                &spec.args,
+                &opt_i64(l.memory),
+                &opt_i64(l.cpu_seconds),
+                &l.wall_timeout.map(|d| d.as_millis() as i64),
+                &opt_i64(l.cgroup.memory_max),
+                &l.cgroup.cpu_percent.map(i64::from),
+                &opt_i64(l.cgroup.max_pids),
+            ],
+        )?;
+        Ok(row.get(0))
+    }
+
+    fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>> {
+        let rows = self.client.lock().unwrap().query(
+            "UPDATE queue_jobs
+                SET state = 'running', attempts = attempts + 1, runner = $1,
+                    lease_until = now() + make_interval(secs => $2)
+              WHERE id IN (SELECT id FROM queue_jobs WHERE state = 'queued'
+                           ORDER BY id LIMIT $3
+                           FOR UPDATE SKIP LOCKED)
+              RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
+                        cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
+            &[&self.runner, &self.lease.as_secs_f64(), &(limit as i64)],
+        )?;
+        let u = |v: Option<i64>| v.map(|v| v as u64);
+        let mut jobs: Vec<ClaimedJob> = rows
+            .iter()
+            .map(|r| ClaimedJob {
+                id: r.get(0),
+                name: r.get(1),
+                spec: ProcessSpec {
+                    program: r.get(2),
+                    args: r.get(3),
+                    limits: ProcessLimits {
+                        memory: u(r.get(4)),
+                        cpu_seconds: u(r.get(5)),
+                        wall_timeout: r
+                            .get::<_, Option<i64>>(6)
+                            .map(|ms| Duration::from_millis(ms as u64)),
+                        cgroup: CgroupLimits {
+                            memory_max: u(r.get(7)),
+                            cpu_percent: r.get::<_, Option<i64>>(8).map(|v| v as u32),
+                            max_pids: u(r.get(9)),
+                        },
+                    },
+                },
+                attempt: r.get::<_, i32>(10) as u32,
+            })
+            .collect();
+        jobs.sort_by_key(|j| j.id);
+        Ok(jobs)
+    }
+
+    fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<bool> {
+        let changed = self.client.lock().unwrap().execute(
+            "UPDATE queue_jobs
+                SET runner = NULL, lease_until = NULL, last_error = $3,
+                    state = CASE WHEN $3::TEXT IS NULL THEN 'done'
+                                 WHEN attempts >= $4 THEN 'failed'
+                                 ELSE 'queued' END
+              WHERE id = $1 AND state = 'running' AND runner = $2",
+            &[&id, &self.runner, &error, &(self.max_attempts as i32)],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Puts back every job whose lease has run out.
+    fn recover(&self) -> StoreResult<usize> {
+        let changed = self.client.lock().unwrap().execute(
+            "UPDATE queue_jobs
+                SET last_error = 'lease of ' || runner || ' expired',
+                    runner = NULL, lease_until = NULL,
+                    state = CASE WHEN attempts >= $1 THEN 'failed' ELSE 'queued' END
+              WHERE state = 'running' AND lease_until < now()",
+            &[&(self.max_attempts as i32)],
+        )?;
+        Ok(changed as usize)
+    }
+
+    fn heartbeat(&self, ids: &[i64]) -> StoreResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.client.lock().unwrap().execute(
+            "UPDATE queue_jobs SET lease_until = now() + make_interval(secs => $3)
+              WHERE id = ANY($1) AND runner = $2 AND state = 'running'",
+            &[&ids, &self.runner, &self.lease.as_secs_f64()],
+        )?;
+        Ok(())
+    }
+
+    /// Renew leases well before they run out: three times per lease.
+    fn heartbeat_interval(&self) -> Option<Duration> {
+        Some(self.lease / 3)
+    }
+
+    fn counts(&self) -> StoreResult<Vec<(String, u64)>> {
+        let rows = self.client.lock().unwrap().query(
+            "SELECT state, COUNT(*) FROM queue_jobs GROUP BY state ORDER BY state",
+            &[],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get(0), r.get::<_, i64>(1) as u64))
+            .collect())
+    }
+}

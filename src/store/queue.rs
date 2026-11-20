@@ -72,6 +72,29 @@ impl ProcessSpec {
     }
 }
 
+/// What every durable queue backend can do, so `run_queue` works with any.
+pub trait JobQueue: Send + Sync {
+    fn backend(&self) -> &'static str;
+    fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64>;
+    /// Up to `limit` queued jobs, oldest first, now owned by this runner.
+    fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>>;
+    /// `false` if this runner no longer owns the job (it was taken over).
+    fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<bool>;
+    /// Puts back jobs whose runner is gone. Returns how many.
+    fn recover(&self) -> StoreResult<usize>;
+    /// Tells the queue this runner is still working on `ids`. Only needed by
+    /// backends that use leases.
+    fn heartbeat(&self, _ids: &[i64]) -> StoreResult<()> {
+        Ok(())
+    }
+    /// How often `run_queue` should call `heartbeat`; `None` if never.
+    fn heartbeat_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// Number of jobs per state, sorted by state.
+    fn counts(&self) -> StoreResult<Vec<(String, u64)>>;
+}
+
 /// A job handed out by `claim`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedJob {
@@ -244,21 +267,26 @@ impl DurableQueue {
 
     /// Records how a claimed job ended. A failure is retried (back to
     /// `queued`) until `max_attempts` attempts were made, then `failed`.
-    pub fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<()> {
+    ///
+    /// Only counts if this process still holds the job: returns `false` if
+    /// the job was recovered and handed to someone else meanwhile (fencing).
+    pub fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<bool> {
         let conn = self.conn.lock().unwrap();
-        match error {
+        let me = std::process::id() as i64;
+        let changed = match error {
             None => conn.execute(
-                "UPDATE jobs SET state = 'done', runner_pid = NULL, last_error = NULL WHERE id = ?1",
-                [id],
+                "UPDATE jobs SET state = 'done', runner_pid = NULL, last_error = NULL
+                 WHERE id = ?1 AND state = 'running' AND runner_pid = ?2",
+                params![id, me],
             )?,
             Some(e) => conn.execute(
-                "UPDATE jobs SET runner_pid = NULL, last_error = ?2,
-                    state = CASE WHEN attempts >= ?3 THEN 'failed' ELSE 'queued' END
-                 WHERE id = ?1",
-                params![id, e, self.max_attempts],
+                "UPDATE jobs SET runner_pid = NULL, last_error = ?3,
+                    state = CASE WHEN attempts >= ?4 THEN 'failed' ELSE 'queued' END
+                 WHERE id = ?1 AND state = 'running' AND runner_pid = ?2",
+                params![id, me, e, self.max_attempts],
             )?,
         };
-        Ok(())
+        Ok(changed == 1)
     }
 
     /// Puts back jobs whose runner process is gone (crashed, killed). Run it
@@ -311,5 +339,27 @@ impl DurableQueue {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+/// The SQLite queue: one machine, runners identified by process id.
+impl JobQueue for DurableQueue {
+    fn backend(&self) -> &'static str {
+        "sqlite"
+    }
+    fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64> {
+        DurableQueue::enqueue(self, name, spec)
+    }
+    fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>> {
+        DurableQueue::claim(self, limit)
+    }
+    fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<bool> {
+        DurableQueue::complete(self, id, error)
+    }
+    fn recover(&self) -> StoreResult<usize> {
+        DurableQueue::recover(self)
+    }
+    fn counts(&self) -> StoreResult<Vec<(String, u64)>> {
+        DurableQueue::counts(self)
     }
 }

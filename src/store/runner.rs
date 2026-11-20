@@ -1,29 +1,33 @@
-//! Moves jobs from a `DurableQueue` into a `WorkerPool` and records how each
-//! one ended.
+//! Moves jobs from a durable queue (any `JobQueue`) into a `WorkerPool` and
+//! records how each one ended.
 
 use std::collections::HashMap;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::StoreResult;
-use super::queue::DurableQueue;
+use super::queue::JobQueue;
 use crate::exec::job::{JobId, Outcome, Requirements};
 use crate::exec::pool::WorkerPool;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RunnerStats {
-    /// Jobs found orphaned by a dead runner and put back at startup.
+    /// Jobs found orphaned (dead runner, expired lease) and put back.
     pub recovered: usize,
     pub succeeded: usize,
     /// Failed attempts (some of them will be retried).
     pub failed_attempts: usize,
+    /// Results the queue refused because another runner had taken the job
+    /// over in the meantime (fencing).
+    pub rejected: usize,
 }
 
 /// Runs queued jobs on `pool` until the queue has nothing left to claim and
-/// every started job has finished. Recovers orphaned jobs first. Keeps at
-/// most `in_flight` jobs claimed at once, so other runners can take the rest.
+/// every started job has finished. Recovers orphaned jobs first, renews
+/// leases while jobs run, and keeps at most `in_flight` jobs claimed at once
+/// so other runners can take the rest.
 pub fn run_queue(
-    queue: &DurableQueue,
+    queue: &dyn JobQueue,
     pool: &mut WorkerPool,
     in_flight: usize,
 ) -> StoreResult<RunnerStats> {
@@ -33,6 +37,7 @@ pub fn run_queue(
     };
     // Pool job id -> queue job id.
     let mut running: HashMap<JobId, i64> = HashMap::new();
+    let mut last_heartbeat = Instant::now();
 
     loop {
         if running.len() < in_flight {
@@ -48,20 +53,29 @@ pub fn run_queue(
             }
         }
 
+        if let Some(every) = queue.heartbeat_interval()
+            && last_heartbeat.elapsed() >= every
+        {
+            let ids: Vec<i64> = running.values().copied().collect();
+            queue.heartbeat(&ids)?;
+            last_heartbeat = Instant::now();
+        }
+
         let finished = pool.take_finished();
         for report in &finished {
             let Some(queue_id) = running.remove(&report.id) else {
                 continue;
             };
-            match &report.outcome {
-                Outcome::Completed => {
-                    queue.complete(queue_id, None)?;
-                    stats.succeeded += 1;
-                }
-                Outcome::Failed(e) | Outcome::Panicked(e) => {
-                    queue.complete(queue_id, Some(e))?;
-                    stats.failed_attempts += 1;
-                }
+            let error = match &report.outcome {
+                Outcome::Completed => None,
+                Outcome::Failed(e) | Outcome::Panicked(e) => Some(e.as_str()),
+            };
+            if !queue.complete(queue_id, error)? {
+                stats.rejected += 1;
+            } else if error.is_none() {
+                stats.succeeded += 1;
+            } else {
+                stats.failed_attempts += 1;
             }
         }
 

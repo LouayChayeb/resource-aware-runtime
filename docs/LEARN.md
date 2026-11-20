@@ -126,6 +126,10 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Crash recovery and liveness checks**: `kill(pid, 0)`, and why reused process ids make it imperfect. Where: `DurableQueue::recover`, `process_alive`.
 - [ ] **At-least-once execution and idempotency**: why a job can run twice, and why jobs must tolerate it. Where: `examples/durable.rs`.
 - [ ] **Retries with a maximum number of attempts**. Where: `DurableQueue::complete`.
+- [ ] **`FOR UPDATE SKIP LOCKED`**: many runners pulling from one table without waiting for each other. Where: `PgQueue::claim` in `src/store/pg_queue.rs`.
+- [ ] **Leases and heartbeats**: ownership that expires unless renewed, for runners on other machines. Where: `lease_until`, `PgQueue::heartbeat`, `run_queue`.
+- [ ] **Fencing**: a runner that lost its lease can't overwrite the new owner's result. Where: `WHERE runner = $2` in `PgQueue::complete`, test `a_runner_that_lost_its_lease_cannot_complete_the_job`.
+- [ ] **Slow vs. dead is undecidable from outside**: why leases trade correctness for availability. Where: the module comment in `src/store/pg_queue.rs`.
 - [ ] **Metrics**: Prometheus counters, gauges and histograms; Grafana dashboards. Where: `src/measure/metrics.rs`.
 - [ ] **Counter vs. gauge vs. histogram**: what each one can answer, and why a counter is graphed as a rate. Where: `Metrics` in `src/measure/metrics.rs`.
 - [ ] **Cumulative histogram buckets**: `le` means "at most", and `+Inf` equals the count. Where: `Histogram::render`.

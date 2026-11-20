@@ -5,6 +5,7 @@
 //! - `sqlite`: a library inside the program, data in one file
 //! - `postgres`: a separate server, reached over a network connection
 
+pub mod pg_queue;
 pub mod postgres;
 pub mod queue;
 pub mod runner;
