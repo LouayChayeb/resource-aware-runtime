@@ -21,3 +21,11 @@ harness = false
 [[bench]]
 name = "threads"
 harness = false
+
+[[bench]]
+name = "queues"
+harness = false
+
+[[bench]]
+name = "false_sharing"
+harness = false

@@ -35,6 +35,9 @@ src/
     mod.rs           HistoryStore trait, shared row types
     sqlite.rs        SQLite: a file, no server
     postgres.rs      PostgreSQL: a server, many concurrent writers
+  sync/            concurrency building blocks
+    mod.rs           CachePadded: one value per cache line
+    ring.rs          RingQueue: lock-free bounded multi-producer, multi-consumer queue
   bin/hog.rs       misbehaving program used by tests and examples
 examples/          demos of one feature each
 benches/           benchmarks
@@ -70,4 +73,6 @@ cargo build --release --examples && ./scripts/delegated.sh ./target/release/exam
 cargo bench --bench scaling             # workers vs. CPU-bound and I/O-bound jobs
 cargo bench --bench allocators          # glibc vs. arena vs. size classes
 cargo bench --bench threads             # locked vs. thread-cached allocation
+cargo bench --bench queues              # Mutex<VecDeque> vs. lock-free RingQueue
+cargo bench --bench false_sharing       # packed vs. cache-line-padded counters
 ```

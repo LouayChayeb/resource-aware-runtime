@@ -22,16 +22,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::memory::allocator::RawAllocator;
 use crate::memory::arena::os;
 use crate::memory::size_class::{FreeBlock, NUM_CLASSES, SLAB_SIZE, class_index, class_size};
+// Each class's lock on its own cache line, so two cores locking neighbouring
+// mutexes don't keep stealing the same line (false sharing).
+use crate::sync::CachePadded;
 
 /// Blocks a thread cache takes from the central list when it runs dry.
 pub const REFILL: usize = 32;
 /// Blocks a thread cache may hold per class before giving half back.
 pub const MAX_LOCAL: usize = 64;
-
-/// Keeps each value on its own 64-byte cache line, so two cores locking
-/// neighbouring mutexes don't keep stealing the same line (false sharing).
-#[repr(align(64))]
-struct CachePadded<T>(T);
 
 /// A chain of free blocks.
 #[derive(Default)]

@@ -7,12 +7,14 @@
 //! - `memory`: arena, size-class and thread-cached allocators
 //! - `isolation`: process jobs with rlimits and cgroups
 //! - `store`: job history in SQLite or PostgreSQL
+//! - `sync`: lock-free queue and cache-line padding
 
 pub mod exec;
 pub mod isolation;
 pub mod measure;
 pub mod memory;
 pub mod store;
+pub mod sync;
 
 pub use exec::job::{JobId, JobReport, Outcome, Priority, Requirements, SubmitError};
 pub use exec::pool::{MetricsHandle, PoolConfig, WorkerPool};
@@ -30,6 +32,8 @@ pub use memory::trace::Trace;
 pub use store::postgres::PgStore;
 pub use store::sqlite::SqliteStore;
 pub use store::{HistoryStore, RunId};
+pub use sync::CachePadded;
+pub use sync::ring::RingQueue;
 
 /// Every program that uses this crate (the demo, examples, benchmarks and
 /// tests) gets the counting allocator, so per-job memory numbers are real.

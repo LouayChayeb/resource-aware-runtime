@@ -91,9 +91,14 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 
 ## 5. Concurrency, deeper
 
-- [ ] **Atomics and memory ordering**
-- [ ] **False sharing**
-- [ ] **Lock-free queues**: what they solve and what they cost
+- [ ] **Atomics and memory ordering**: `Relaxed` for tickets, `Release`/`Acquire` to hand data from one thread to another. Where: `push`/`pop` in `src/sync/ring.rs`.
+- [ ] **Compare-and-swap (CAS) loops**: try, and if another thread got there first, retry with what it left. Where: `compare_exchange_weak` in `src/sync/ring.rs`.
+- [ ] **False sharing**: separate variables on one cache line slow each other down. Where: `CachePadded` in `src/sync/mod.rs`, `benches/false_sharing.rs`.
+- [ ] **Lock-free queues**: what they solve and what they cost. Where: `RingQueue` in `src/sync/ring.rs`, `benches/queues.rs`.
+- [ ] **Lock-free vs. wait-free**: some thread always progresses, but a given thread may retry. Where: the module comment in `src/sync/ring.rs`.
+- [ ] **`UnsafeCell` and `MaybeUninit`**: shared mutable slots and memory that isn't a value yet. Where: `Slot` in `src/sync/ring.rs`.
+- [ ] **Wrap-around arithmetic**: counters that overflow without breaking comparisons. Where: `wrapping_sub` in `src/sync/ring.rs` and its wrap-around test.
+- [ ] **Testing concurrent code**: stress tests that check exactly-once delivery and ordering. Where: `tests/ring.rs`. (Tools that explore every possible thread interleaving, such as `loom`, aren't used yet.)
 
 ## 6. Running it as a service
 
