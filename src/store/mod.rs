@@ -1,11 +1,13 @@
-//! Keeping results after the program ends: job history in a database.
-//!
-//! Two backends behind one trait, so they can be swapped and run through the
-//! same tests:
+//! Keeping things after the program ends:
+//! - `queue` + `runner`: a durable queue of process jobs that survives crashes
+//! - job history in a database, two backends behind one trait, so they can be
+//!   swapped and run through the same tests:
 //! - `sqlite`: a library inside the program, data in one file
 //! - `postgres`: a separate server, reached over a network connection
 
 pub mod postgres;
+pub mod queue;
+pub mod runner;
 pub mod sqlite;
 
 use std::time::Duration;

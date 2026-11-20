@@ -121,6 +121,11 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Schemas as namespaces**: isolated tables per test. Where: `search_path` in `PgStore::connect`, `tests/postgres.rs`.
 - [ ] **Indexes, primary keys, `GROUP BY`, `LEFT JOIN`, `FILTER`**. Where: the schemas and `stats_by_name`, `runs`.
 - [ ] **WAL journal mode and `synchronous`**: durability vs. speed. Where: `SqliteStore::open`.
+- [ ] **Durable job queues and job states**: queued, running, done, failed. Where: `src/store/queue.rs`.
+- [ ] **Atomic claiming**: `BEGIN IMMEDIATE` plus `UPDATE ... RETURNING`, so two runners never get the same job. Where: `DurableQueue::claim_for`, test `concurrent_runners_never_claim_the_same_job`.
+- [ ] **Crash recovery and liveness checks**: `kill(pid, 0)`, and why reused process ids make it imperfect. Where: `DurableQueue::recover`, `process_alive`.
+- [ ] **At-least-once execution and idempotency**: why a job can run twice, and why jobs must tolerate it. Where: `examples/durable.rs`.
+- [ ] **Retries with a maximum number of attempts**. Where: `DurableQueue::complete`.
 - [ ] **Metrics**: Prometheus counters, gauges and histograms; Grafana dashboards. Where: `src/measure/metrics.rs`.
 - [ ] **Counter vs. gauge vs. histogram**: what each one can answer, and why a counter is graphed as a rate. Where: `Metrics` in `src/measure/metrics.rs`.
 - [ ] **Cumulative histogram buckets**: `le` means "at most", and `+Inf` equals the count. Where: `Histogram::render`.

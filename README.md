@@ -36,6 +36,8 @@ src/
     mod.rs           HistoryStore trait, shared row types
     sqlite.rs        SQLite: a file, no server
     postgres.rs      PostgreSQL: a server, many concurrent writers
+    queue.rs         durable queue of process jobs (SQLite): claims, retries, crash recovery
+    runner.rs        feeds the durable queue into the worker pool
   sync/            concurrency building blocks
     mod.rs           CachePadded: one value per cache line
     ring.rs          RingQueue: lock-free bounded multi-producer, multi-consumer queue
@@ -67,6 +69,7 @@ cargo run --release --example serve     # live load; metrics at http://127.0.0.1
 cargo build --release                   # builds `hog`, needed by the next two
 cargo run --release --example processes
 cargo run --release --example history   # saves every job to runtime.db (SQLite) and queries it
+cargo run --release --example durable   # kills a runner mid-work; a new one recovers the queue
 ./scripts/postgres.sh up                # PostgreSQL on 127.0.0.1:55432 (also enables its tests)
 cargo run --release --example history -- postgres
 cargo build --release --examples && ./scripts/delegated.sh ./target/release/examples/cgroups

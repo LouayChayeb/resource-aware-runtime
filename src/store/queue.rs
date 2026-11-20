@@ -1,0 +1,315 @@
+//! A durable queue of process jobs in SQLite: jobs survive a crash of the
+//! runtime.
+//!
+//! Life of a job:
+//!
+//! ```text
+//! enqueue ──> queued ──claim──> running ──complete(ok)──> done
+//!               ^                  │
+//!               │                  ├─complete(failed), attempts < max ──┐
+//!               └──────────────────┤                                    │
+//!                 recover()        │ (runner died)          retry ──────┘
+//!                                  └─complete(failed), attempts = max ──> failed
+//! ```
+//!
+//! - `claim` moves jobs from `queued` to `running` inside one transaction
+//!   (`BEGIN IMMEDIATE`, which takes SQLite's write lock up front), so two
+//!   runners can never claim the same job.
+//! - Each claimed job records the claiming process's id. `recover` finds jobs
+//!   whose runner process no longer exists (it crashed or was killed) and
+//!   puts them back in the queue.
+//! - So a job can run more than once: if the runner dies after the job ran
+//!   but before `complete` was saved, it runs again. That is "at-least-once"
+//!   execution, the normal guarantee of job queues. Jobs should therefore be
+//!   idempotent: running one twice must be harmless.
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use rusqlite::{Connection, TransactionBehavior, params};
+
+use super::StoreResult;
+use crate::isolation::cgroup::CgroupLimits;
+use crate::isolation::process::ProcessLimits;
+
+/// Separates arguments in the stored text. It can't appear in normal
+/// command-line arguments.
+const ARG_SEPARATOR: char = '\u{1f}';
+
+/// A command to run, with its limits, in a form that can be stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub limits: ProcessLimits,
+}
+
+impl ProcessSpec {
+    pub fn new(program: impl Into<String>) -> Self {
+        ProcessSpec {
+            program: program.into(),
+            args: Vec::new(),
+            limits: ProcessLimits::default(),
+        }
+    }
+
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    pub fn limits(mut self, limits: ProcessLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args);
+        command
+    }
+}
+
+/// A job handed out by `claim`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedJob {
+    pub id: i64,
+    pub name: String,
+    pub spec: ProcessSpec,
+    /// Including this one.
+    pub attempt: u32,
+}
+
+/// One stored job, for inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEntry {
+    pub id: i64,
+    pub name: String,
+    pub state: String,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+const MIGRATIONS: &[&str] = &[
+    // 1: the queue
+    "CREATE TABLE jobs (
+        id              INTEGER PRIMARY KEY,
+        name            TEXT    NOT NULL,
+        program         TEXT    NOT NULL,
+        args            TEXT    NOT NULL,
+        memory          INTEGER,
+        cpu_seconds     INTEGER,
+        wall_timeout_ms INTEGER,
+        cg_memory_max   INTEGER,
+        cg_cpu_percent  INTEGER,
+        cg_max_pids     INTEGER,
+        state           TEXT    NOT NULL DEFAULT 'queued'
+                        CHECK (state IN ('queued', 'running', 'done', 'failed')),
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        runner_pid      INTEGER,
+        last_error      TEXT
+    );
+    CREATE INDEX jobs_by_state ON jobs(state, id);",
+];
+
+pub struct DurableQueue {
+    conn: Mutex<Connection>,
+    max_attempts: u32,
+}
+
+/// Whether a process with this id exists. `kill` with signal 0 checks
+/// without sending anything. (Process ids are reused eventually, so a very
+/// old dead runner's id could belong to a new, unrelated process; a real
+/// system would also store the process start time.)
+fn process_alive(pid: i64) -> bool {
+    // SAFETY: signal 0 only checks permissions and existence.
+    let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn opt_u64(v: Option<u64>) -> Option<i64> {
+    v.map(|v| v as i64)
+}
+
+impl DurableQueue {
+    /// Opens (or creates) the queue file. A job that fails is tried up to
+    /// `max_attempts` times in total.
+    pub fn open(path: impl AsRef<Path>, max_attempts: u32) -> StoreResult<Self> {
+        assert!(max_attempts >= 1);
+        let mut conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Several runners may use the file: wait for the write lock instead
+        // of failing at once.
+        conn.busy_timeout(Duration::from_secs(10))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", i as i64 + 1)?;
+        }
+        tx.commit()?;
+        Ok(DurableQueue {
+            conn: Mutex::new(conn),
+            max_attempts,
+        })
+    }
+
+    pub fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64> {
+        let args: String = spec
+            .args
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(&ARG_SEPARATOR.to_string());
+        let l = &spec.limits;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
+                               cg_memory_max, cg_cpu_percent, cg_max_pids)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                name,
+                spec.program,
+                args,
+                opt_u64(l.memory),
+                opt_u64(l.cpu_seconds),
+                l.wall_timeout.map(|d| d.as_millis() as i64),
+                opt_u64(l.cgroup.memory_max),
+                l.cgroup.cpu_percent.map(i64::from),
+                opt_u64(l.cgroup.max_pids),
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Claims up to `limit` queued jobs, oldest first, for this process.
+    pub fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>> {
+        self.claim_for(limit, std::process::id() as i64)
+    }
+
+    /// Like `claim`, recording `runner_pid` as the claiming process. Lets
+    /// tests act as a runner that has since died.
+    pub fn claim_for(&self, limit: usize, runner_pid: i64) -> StoreResult<Vec<ClaimedJob>> {
+        let mut conn = self.conn.lock().unwrap();
+        // IMMEDIATE: take the write lock before reading, so no other runner
+        // can claim the same rows between our SELECT and UPDATE.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let claimed = {
+            let mut stmt = tx.prepare(
+                "UPDATE jobs SET state = 'running', attempts = attempts + 1, runner_pid = ?1
+                 WHERE id IN (SELECT id FROM jobs WHERE state = 'queued' ORDER BY id LIMIT ?2)
+                 RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
+                           cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
+            )?;
+            let rows = stmt.query_map(params![runner_pid, limit as i64], |r| {
+                let args: String = r.get(3)?;
+                let u = |v: Option<i64>| v.map(|v| v as u64);
+                Ok(ClaimedJob {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    spec: ProcessSpec {
+                        program: r.get(2)?,
+                        args: if args.is_empty() {
+                            Vec::new()
+                        } else {
+                            args.split(ARG_SEPARATOR).map(str::to_string).collect()
+                        },
+                        limits: ProcessLimits {
+                            memory: u(r.get(4)?),
+                            cpu_seconds: u(r.get(5)?),
+                            wall_timeout: r
+                                .get::<_, Option<i64>>(6)?
+                                .map(|ms| Duration::from_millis(ms as u64)),
+                            cgroup: CgroupLimits {
+                                memory_max: u(r.get(7)?),
+                                cpu_percent: r.get::<_, Option<i64>>(8)?.map(|v| v as u32),
+                                max_pids: u(r.get(9)?),
+                            },
+                        },
+                    },
+                    attempt: r.get::<_, i64>(10)? as u32,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        let mut claimed = claimed;
+        // RETURNING doesn't promise an order.
+        claimed.sort_by_key(|j| j.id);
+        Ok(claimed)
+    }
+
+    /// Records how a claimed job ended. A failure is retried (back to
+    /// `queued`) until `max_attempts` attempts were made, then `failed`.
+    pub fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<()> {
+        let conn = self.conn.lock().unwrap();
+        match error {
+            None => conn.execute(
+                "UPDATE jobs SET state = 'done', runner_pid = NULL, last_error = NULL WHERE id = ?1",
+                [id],
+            )?,
+            Some(e) => conn.execute(
+                "UPDATE jobs SET runner_pid = NULL, last_error = ?2,
+                    state = CASE WHEN attempts >= ?3 THEN 'failed' ELSE 'queued' END
+                 WHERE id = ?1",
+                params![id, e, self.max_attempts],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Puts back jobs whose runner process is gone (crashed, killed). Run it
+    /// when a runner starts. Returns how many jobs were recovered. A job that
+    /// already used all its attempts is marked failed instead.
+    pub fn recover(&self) -> StoreResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let orphans: Vec<(i64, i64)> = {
+            let mut stmt = tx.prepare("SELECT id, runner_pid FROM jobs WHERE state = 'running'")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|(_, pid)| !process_alive(*pid))
+                .collect()
+        };
+        for (id, pid) in &orphans {
+            tx.execute(
+                "UPDATE jobs SET runner_pid = NULL,
+                    last_error = 'runner ' || ?2 || ' died while running it',
+                    state = CASE WHEN attempts >= ?3 THEN 'failed' ELSE 'queued' END
+                 WHERE id = ?1",
+                params![id, pid, self.max_attempts],
+            )?;
+        }
+        tx.commit()?;
+        Ok(orphans.len())
+    }
+
+    /// Number of jobs per state, sorted by state.
+    pub fn counts(&self) -> StoreResult<Vec<(String, u64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT state, COUNT(*) FROM jobs GROUP BY state ORDER BY state")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn entries(&self) -> StoreResult<Vec<QueueEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT id, name, state, attempts, last_error FROM jobs ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(QueueEntry {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                state: r.get(2)?,
+                attempts: r.get::<_, i64>(3)? as u32,
+                last_error: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}

@@ -30,6 +30,8 @@ pub use memory::size_class::SizeClassAllocator;
 pub use memory::thread_cache::{SharedSizeClasses, ThreadCache};
 pub use memory::trace::Trace;
 pub use store::postgres::PgStore;
+pub use store::queue::{DurableQueue, ProcessSpec};
+pub use store::runner::run_queue;
 pub use store::sqlite::SqliteStore;
 pub use store::{HistoryStore, RunId};
 pub use sync::CachePadded;
