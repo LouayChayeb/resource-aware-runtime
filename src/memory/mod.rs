@@ -8,6 +8,7 @@
 
 pub mod allocator;
 pub mod arena;
+pub mod global;
 pub mod size_class;
 pub mod thread_cache;
 pub mod trace;

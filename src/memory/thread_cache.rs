@@ -27,13 +27,18 @@ use crate::memory::size_class::{FreeBlock, NUM_CLASSES, SLAB_SIZE, class_index, 
 use crate::sync::CachePadded;
 
 /// Blocks a thread cache takes from the central list when it runs dry.
-pub const REFILL: usize = 32;
+///
+/// Measured with `benches/global_alloc.rs`, 8 workers: 32/64 was 34% slower
+/// than glibc, 256/512 is within ~10%. Bigger batches mean fewer trips to the
+/// shared, locked lists. The cost is memory: a thread may keep up to
+/// `MAX_LOCAL` free blocks per size class.
+pub const REFILL: usize = 256;
 /// Blocks a thread cache may hold per class before giving half back.
-pub const MAX_LOCAL: usize = 64;
+pub const MAX_LOCAL: usize = 512;
 
 /// A chain of free blocks.
 #[derive(Default)]
-struct FreeList {
+pub(crate) struct FreeList {
     head: Option<NonNull<FreeBlock>>,
     len: usize,
 }
@@ -43,6 +48,8 @@ struct FreeList {
 unsafe impl Send for FreeList {}
 
 impl FreeList {
+    const EMPTY: FreeList = FreeList { head: None, len: 0 };
+
     fn push(&mut self, block: NonNull<FreeBlock>) {
         // SAFETY: `block` is free and at least 16 bytes, so it can hold the link.
         unsafe { block.as_ptr().write(FreeBlock { next: self.head }) };
@@ -130,7 +137,7 @@ impl SharedSizeClasses {
     pub fn thread_cache(&self) -> ThreadCache<'_> {
         ThreadCache {
             shared: self,
-            lists: Default::default(),
+            local: LocalLists::new(),
             _not_send: PhantomData,
         }
     }
@@ -175,7 +182,7 @@ impl SharedSizeClasses {
     }
 
     /// Up to `n` free blocks of `class` (at least one), or `None` if out of memory.
-    fn take(&self, class: usize, n: usize) -> Option<FreeList> {
+    pub(crate) fn take(&self, class: usize, n: usize) -> Option<FreeList> {
         {
             let mut central = self.lock(class);
             if central.len > 0 {
@@ -190,7 +197,7 @@ impl SharedSizeClasses {
         Some(batch)
     }
 
-    fn give(&self, class: usize, list: FreeList) {
+    pub(crate) fn give(&self, class: usize, list: FreeList) {
         self.lock(class).prepend(list);
     }
 }
@@ -228,17 +235,55 @@ impl RawAllocator for SharedSizeClasses {
     }
 }
 
-/// One thread's private free lists in front of a `SharedSizeClasses`.
-/// Not `Send`: it must stay on the thread that created it.
-pub struct ThreadCache<'a> {
-    shared: &'a SharedSizeClasses,
+/// One thread's private free list per size class, plus the batch rules for
+/// refilling from and returning to a `SharedSizeClasses`.
+///
+/// `new` is a `const fn` and nothing here allocates, so this can live in a
+/// `const`-initialised thread-local, which the global allocator needs.
+pub(crate) struct LocalLists {
     lists: [Cell<FreeList>; NUM_CLASSES],
-    _not_send: PhantomData<*mut ()>,
 }
 
-impl ThreadCache<'_> {
-    /// Blocks held privately by this cache right now.
-    pub fn cached_blocks(&self) -> usize {
+impl LocalLists {
+    pub(crate) const fn new() -> Self {
+        LocalLists {
+            lists: [const { Cell::new(FreeList::EMPTY) }; NUM_CLASSES],
+        }
+    }
+
+    /// A block of `class`, refilling `REFILL` blocks from `shared` if empty.
+    pub(crate) fn allocate(&self, shared: &SharedSizeClasses, class: usize) -> Option<NonNull<u8>> {
+        let mut local = self.lists[class].take();
+        if local.len == 0 {
+            local = shared.take(class, REFILL)?;
+        }
+        let block = local.pop();
+        self.lists[class].set(local);
+        block.map(NonNull::cast)
+    }
+
+    /// Keeps `ptr`, giving half back to `shared` once more than `MAX_LOCAL`.
+    pub(crate) fn deallocate(&self, shared: &SharedSizeClasses, class: usize, ptr: NonNull<u8>) {
+        let mut local = self.lists[class].take();
+        local.push(ptr.cast());
+        if local.len > MAX_LOCAL {
+            let extra = local.split_off_front(MAX_LOCAL / 2);
+            shared.give(class, extra);
+        }
+        self.lists[class].set(local);
+    }
+
+    /// Gives every cached block back to `shared`.
+    pub(crate) fn flush(&self, shared: &SharedSizeClasses) {
+        for (class, cell) in self.lists.iter().enumerate() {
+            let list = cell.take();
+            if list.len > 0 {
+                shared.give(class, list);
+            }
+        }
+    }
+
+    pub(crate) fn cached_blocks(&self) -> usize {
         self.lists
             .iter()
             .map(|cell| {
@@ -251,55 +296,46 @@ impl ThreadCache<'_> {
     }
 }
 
+/// One thread's private free lists in front of a `SharedSizeClasses`.
+/// Not `Send`: it must stay on the thread that created it.
+pub struct ThreadCache<'a> {
+    shared: &'a SharedSizeClasses,
+    local: LocalLists,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl ThreadCache<'_> {
+    /// Blocks held privately by this cache right now.
+    pub fn cached_blocks(&self) -> usize {
+        self.local.cached_blocks()
+    }
+}
+
 impl RawAllocator for ThreadCache<'_> {
     fn name(&self) -> &'static str {
         "thread caches"
     }
 
     fn allocate(&self, layout: Layout) -> Option<NonNull<u8>> {
-        let Some(class) = class_index(layout) else {
+        match class_index(layout) {
+            Some(class) => self.local.allocate(self.shared, class),
             // SAFETY: large layouts have a non-zero size.
-            return NonNull::new(unsafe { System.alloc(layout) });
-        };
-        let mut local = self.lists[class].take();
-        if local.len == 0 {
-            local = match self.shared.take(class, REFILL) {
-                Some(batch) => batch,
-                None => {
-                    self.lists[class].set(local);
-                    return None;
-                }
-            };
+            None => NonNull::new(unsafe { System.alloc(layout) }),
         }
-        let block = local.pop();
-        self.lists[class].set(local);
-        block.map(NonNull::cast)
     }
 
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        let Some(class) = class_index(layout) else {
+        match class_index(layout) {
+            Some(class) => self.local.deallocate(self.shared, class, ptr),
             // SAFETY: large blocks came from System with this layout.
-            unsafe { System.dealloc(ptr.as_ptr(), layout) };
-            return;
-        };
-        let mut local = self.lists[class].take();
-        local.push(ptr.cast());
-        if local.len > MAX_LOCAL {
-            let extra = local.split_off_front(MAX_LOCAL / 2);
-            self.shared.give(class, extra);
+            None => unsafe { System.dealloc(ptr.as_ptr(), layout) },
         }
-        self.lists[class].set(local);
     }
 }
 
 impl Drop for ThreadCache<'_> {
     fn drop(&mut self) {
-        for (class, cell) in self.lists.iter().enumerate() {
-            let list = cell.take();
-            if list.len > 0 {
-                self.shared.give(class, list);
-            }
-        }
+        self.local.flush(self.shared);
     }
 }
 

@@ -9,6 +9,11 @@ libc = "0.2.191"
 postgres = "0.19.14"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 
+[features]
+# Use this crate's thread-cached size-class allocator as the global allocator
+# (for every Box, Vec and String) instead of glibc's malloc.
+thread-cache-alloc = []
+
 # Benchmarks are plain programs with their own main, not libtest benches.
 [[bench]]
 name = "scaling"
@@ -28,4 +33,8 @@ harness = false
 
 [[bench]]
 name = "false_sharing"
+harness = false
+
+[[bench]]
+name = "global_alloc"
 harness = false

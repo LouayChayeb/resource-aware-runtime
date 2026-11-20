@@ -27,6 +27,7 @@ src/
     arena.rs         mmap'd bump arena, per-worker scratch arena
     size_class.rs    size classes with free lists (single thread)
     thread_cache.rs  shared size classes with per-thread caches
+    global.rs        the thread-cached allocator as #[global_allocator] (feature)
     trace.rs         seeded allocation traces and replay
   isolation/       process jobs
     process.rs       child processes with rlimits and a timeout
@@ -75,4 +76,8 @@ cargo bench --bench allocators          # glibc vs. arena vs. size classes
 cargo bench --bench threads             # locked vs. thread-cached allocation
 cargo bench --bench queues              # Mutex<VecDeque> vs. lock-free RingQueue
 cargo bench --bench false_sharing       # packed vs. cache-line-padded counters
+cargo bench --bench global_alloc        # glibc under every allocation...
+cargo bench --bench global_alloc --features thread-cache-alloc   # ...vs. this crate's allocator
+
+cargo test --features thread-cache-alloc   # the whole suite on this crate's allocator
 ```

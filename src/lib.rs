@@ -37,5 +37,21 @@ pub use sync::ring::RingQueue;
 
 /// Every program that uses this crate (the demo, examples, benchmarks and
 /// tests) gets the counting allocator, so per-job memory numbers are real.
+/// Underneath it is glibc's malloc, or this crate's own thread-cached
+/// allocator with `--features thread-cache-alloc`.
+#[cfg(not(feature = "thread-cache-alloc"))]
 #[global_allocator]
-static ALLOCATOR: measure::resources::TrackingAllocator = measure::resources::TrackingAllocator;
+static ALLOCATOR: measure::resources::TrackingAllocator =
+    measure::resources::TrackingAllocator(std::alloc::System);
+
+#[cfg(feature = "thread-cache-alloc")]
+#[global_allocator]
+static ALLOCATOR: measure::resources::TrackingAllocator<memory::global::ThreadCachedAlloc> =
+    measure::resources::TrackingAllocator(memory::global::ThreadCachedAlloc);
+
+/// Which allocator sits under every `Box`, `Vec` and `String` in this build.
+pub const GLOBAL_ALLOCATOR: &str = if cfg!(feature = "thread-cache-alloc") {
+    "thread-cached size classes (this crate)"
+} else {
+    "glibc malloc"
+};

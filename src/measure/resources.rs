@@ -92,16 +92,16 @@ fn on_free(size: usize) {
     let _ = LIVE.try_with(|live| live.set(live.get() - size as i64));
 }
 
-/// Wraps the system allocator and counts bytes per thread.
-/// Registered as the global allocator in `lib.rs`.
-pub struct TrackingAllocator;
+/// Wraps another allocator (`A`: glibc's `System` by default) and counts
+/// bytes per thread. Registered as the global allocator in `lib.rs`.
+pub struct TrackingAllocator<A = System>(pub A);
 
-// SAFETY: every call is forwarded unchanged to `System`, which upholds the
+// SAFETY: every call is forwarded unchanged to `A`, which upholds the
 // `GlobalAlloc` contract. The counting does not allocate and does not touch
 // the memory.
-unsafe impl GlobalAlloc for TrackingAllocator {
+unsafe impl<A: GlobalAlloc> GlobalAlloc for TrackingAllocator<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
+        let ptr = unsafe { self.0.alloc(layout) };
         if !ptr.is_null() {
             on_alloc(layout.size());
         }
@@ -109,7 +109,7 @@ unsafe impl GlobalAlloc for TrackingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc_zeroed(layout) };
+        let ptr = unsafe { self.0.alloc_zeroed(layout) };
         if !ptr.is_null() {
             on_alloc(layout.size());
         }
@@ -117,12 +117,12 @@ unsafe impl GlobalAlloc for TrackingAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
+        unsafe { self.0.dealloc(ptr, layout) };
         on_free(layout.size());
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        let new_ptr = unsafe { self.0.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
             on_free(layout.size());
             on_alloc(new_size);

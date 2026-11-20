@@ -52,6 +52,10 @@ Rust for this part: closures, `FnOnce`, `Send`/`'static`, `Box<dyn ...>`, `Arc`,
 - [ ] **CPU caches**: cache lines, locality, the memory hierarchy
 - [ ] **Allocator designs**: bump/arena, free list, size classes, slab, buddy
 - [ ] **Thread-local caches**: why per-thread allocation avoids lock contention. Where: `ThreadCache` in `src/memory/thread_cache.rs`.
+- [ ] **Writing a `#[global_allocator]`**: it must never allocate, panic or unwind; `const` thread-locals; why no thread-exit destructor. Where: `src/memory/global.rs`.
+- [ ] **Compile-time configuration (Cargo features, `cfg!`)**: choose the global allocator per build. Where: `thread-cache-alloc` in `Cargo.toml`, `src/lib.rs`.
+- [ ] **In-place `realloc`**: growing within the same size class costs nothing. Where: `ThreadCachedAlloc::realloc`.
+- [ ] **Tuning with measurements**: batch sizes trade memory for fewer lock trips. Where: `REFILL`/`MAX_LOCAL` in `src/memory/thread_cache.rs`, `benches/global_alloc.rs`.
 - [ ] **Batching**: take or return many blocks per lock, not one. Where: `REFILL`, `MAX_LOCAL` and `SharedSizeClasses::take`/`give`.
 - [ ] **Lock granularity**: one lock per size class, not one for everything. Where: `classes` in `SharedSizeClasses`.
 - [ ] **Lock-free bump with atomics**: `fetch_add` gives each thread its own slab without a lock. Where: `SharedSizeClasses::new_slab`.
