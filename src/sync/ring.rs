@@ -28,9 +28,10 @@
 //! another to release something. The trade-off: the queue is bounded, and a
 //! full queue (or empty one) returns immediately instead of waiting.
 
-use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
+
+use super::prim::{AtomicUsize, UnsafeCell};
 
 use super::CachePadded;
 
@@ -101,7 +102,7 @@ impl<T> RingQueue<T> {
                     Ok(_) => {
                         // SAFETY: winning the CAS made this thread the only
                         // owner of the slot until `seq` is published below.
-                        unsafe { (*slot.value.get()).write(value) };
+                        slot.value.with_mut(|v| unsafe { (*v).write(value) });
                         slot.seq.store(pos.wrapping_add(1), Ordering::Release);
                         return Ok(());
                     }
@@ -137,7 +138,7 @@ impl<T> RingQueue<T> {
                         // SAFETY: the Acquire load saw the producer's Release
                         // store, so the value is fully written, and winning the
                         // CAS made this thread its only reader.
-                        let value = unsafe { (*slot.value.get()).assume_init_read() };
+                        let value = slot.value.with_mut(|v| unsafe { (*v).assume_init_read() });
                         // Free the slot for the producer one lap later.
                         slot.seq
                             .store(pos.wrapping_add(self.mask + 1), Ordering::Release);
@@ -174,7 +175,8 @@ impl<T> Drop for RingQueue<T> {
     }
 }
 
-#[cfg(test)]
+// Loom atomics only work inside loom::model, so these run in normal builds.
+#[cfg(all(test, not(rae_loom)))]
 mod tests {
     use super::*;
 

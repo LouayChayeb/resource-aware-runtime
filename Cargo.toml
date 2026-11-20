@@ -16,6 +16,11 @@ serde_json = "1.0.154"
 # (for every Box, Vec and String) instead of glibc's malloc.
 thread-cache-alloc = []
 
+# `cfg(rae_loom)` is set by RUSTFLAGS="--cfg rae_loom" to model-check the lock-free
+# queue (tests/loom_ring.rs); tell the compiler it is expected.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(rae_loom)"] }
+
 # Benchmarks are plain programs with their own main, not libtest benches.
 [[bench]]
 name = "scaling"
@@ -48,3 +53,6 @@ harness = false
 [[bench]]
 name = "steal"
 harness = false
+
+[target."cfg(rae_loom)".dependencies]
+loom = "0.7.3"

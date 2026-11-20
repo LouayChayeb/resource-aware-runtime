@@ -73,5 +73,14 @@ jobs:
             exit 1
           fi
 
+      # Every interleaving of small concurrent scenarios on the lock-free
+      # queue, with memory-ordering checks. Separate target dir: the flag
+      # changes how the whole crate is compiled.
+      - name: Model-check the lock-free queue (loom)
+        run: cargo test --release --test loom_ring
+        env:
+          RUSTFLAGS: --cfg rae_loom
+          CARGO_TARGET_DIR: target/loom
+
       - name: Examples and benchmarks build
         run: cargo build --release --examples --benches

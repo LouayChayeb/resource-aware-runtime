@@ -108,7 +108,10 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Lock-free vs. wait-free**: some thread always progresses, but a given thread may retry. Where: the module comment in `src/sync/ring.rs`.
 - [ ] **`UnsafeCell` and `MaybeUninit`**: shared mutable slots and memory that isn't a value yet. Where: `Slot` in `src/sync/ring.rs`.
 - [ ] **Wrap-around arithmetic**: counters that overflow without breaking comparisons. Where: `wrapping_sub` in `src/sync/ring.rs` and its wrap-around test.
-- [ ] **Testing concurrent code**: stress tests that check exactly-once delivery and ordering. Where: `tests/ring.rs`. (Tools that explore every possible thread interleaving, such as `loom`, aren't used yet.)
+- [ ] **Testing concurrent code**: stress tests that check exactly-once delivery and ordering. Where: `tests/ring.rs`.
+- [ ] **Model checking with loom**: run a small test under every interleaving and check memory ordering; why a stress test on x86 can pass with a missing `Release` while loom fails at once. Where: `tests/loom_ring.rs`, `prim` in `src/sync/mod.rs`.
+- [ ] **Keeping state spaces small**: tiny models, preemption bounds, no spinning waits. Where: `model` and the comment in `two_consumers_never_get_the_same_value`.
+- [ ] **Conditional compilation (`cfg`) for test-only instrumentation**: same code, swapped primitives. Where: `--cfg rae_loom`, `src/sync/mod.rs`.
 
 ## 6. Running it as a service
 

@@ -104,4 +104,7 @@ cargo bench --bench global_alloc        # glibc under every allocation...
 cargo bench --bench global_alloc --features thread-cache-alloc   # ...vs. this crate's allocator
 
 cargo test --features thread-cache-alloc   # the whole suite on this crate's allocator
+
+# every interleaving of small scenarios on the lock-free queue (loom)
+RUSTFLAGS="--cfg rae_loom" CARGO_TARGET_DIR=target/loom cargo test --release --test loom_ring
 ```
