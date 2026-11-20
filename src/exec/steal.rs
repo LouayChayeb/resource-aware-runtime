@@ -23,10 +23,10 @@
 //! Each deque here is a small `Mutex<VecDeque>`. Production executors use
 //! lock-free deques (Chase-Lev); the scheduling idea is the same.
 //!
-//! Known bottleneck: `pending` is one counter that every spawn and every
-//! finished task updates, so with tiny tasks all cores still fight over its
-//! cache line (see `benches/steal.rs`, the empty-task tree). Per-worker
-//! counters, summed only when someone waits, would remove it.
+//! Counting is per worker too: a single shared "tasks pending" counter, which
+//! every spawn and every finish would update, made all cores fight over one
+//! cache line with tiny tasks. Each worker now counts on its own line, and
+//! `wait` adds the counts up (see `Shared::all_done` for why that is safe).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -57,19 +57,29 @@ pub struct StealStats {
     pub panicked: u64,
 }
 
+/// Counters each worker updates on its own cache line, so counting never
+/// makes workers contend. Read (summed) only by `wait` and `stats`.
+#[derive(Default)]
+struct Counters {
+    /// Tasks spawned by this worker (the last slot: spawned from outside).
+    spawned: AtomicU64,
+    /// Tasks this worker finished running.
+    finished: AtomicU64,
+    local: AtomicU64,
+    stolen: AtomicU64,
+}
+
 struct Shared {
     mode: Mode,
     /// One per worker (only the first is used in `Central` mode).
     deques: Vec<CachePadded<Mutex<VecDeque<Task>>>>,
-    /// Tasks spawned but not finished yet.
-    pending: AtomicUsize,
+    /// One per worker, plus one for spawns from outside the pool.
+    counters: Vec<CachePadded<Counters>>,
     /// Sleeping workers and `wait` callers park here.
     sleep: Mutex<()>,
     wake: Condvar,
     shutting_down: AtomicBool,
     next_outside: AtomicUsize,
-    local: AtomicU64,
-    stolen: AtomicU64,
     panicked: AtomicU64,
 }
 
@@ -92,7 +102,10 @@ impl Shared {
     }
 
     fn push(&self, task: Task, from_worker: Option<usize>) {
-        self.pending.fetch_add(1, Ordering::SeqCst);
+        // Count before the task becomes visible, so it can't finish (and be
+        // counted as finished) before it is counted as spawned.
+        let slot = from_worker.unwrap_or(self.counters.len() - 1);
+        self.counters[slot].spawned.fetch_add(1, Ordering::SeqCst);
         let i = self.deque_for_new_task(from_worker);
         self.deques[i].lock().unwrap().push_back(task);
         self.wake.notify_one();
@@ -100,38 +113,61 @@ impl Shared {
 
     /// Own deque first (newest task), then the others (oldest task).
     fn find_task(&self, me: usize) -> Option<Task> {
+        let mine = &self.counters[me];
         if self.mode == Mode::Central {
             let task = self.deques[0].lock().unwrap().pop_front();
             if task.is_some() {
-                self.local.fetch_add(1, Ordering::Relaxed);
+                mine.local.fetch_add(1, Ordering::Relaxed);
             }
             return task;
         }
         if let Some(task) = self.deques[me].lock().unwrap().pop_back() {
-            self.local.fetch_add(1, Ordering::Relaxed);
+            mine.local.fetch_add(1, Ordering::Relaxed);
             return Some(task);
         }
         let n = self.deques.len();
         for offset in 1..n {
             let victim = (me + offset) % n;
             if let Some(task) = self.deques[victim].lock().unwrap().pop_front() {
-                self.stolen.fetch_add(1, Ordering::Relaxed);
+                mine.stolen.fetch_add(1, Ordering::Relaxed);
                 return Some(task);
             }
         }
         None
     }
 
-    fn run(&self, task: Task) {
+    fn run(&self, task: Task, me: usize) {
         if panic::catch_unwind(AssertUnwindSafe(task)).is_err() {
             self.panicked.fetch_add(1, Ordering::Relaxed);
         }
-        if self.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
-            // Last task done: wake `wait` callers. Taking the lock first means
-            // a caller can't miss this between checking `pending` and sleeping.
-            let _guard = self.sleep.lock().unwrap();
-            self.wake.notify_all();
-        }
+        self.counters[me].finished.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Whether every spawned task has finished.
+    ///
+    /// Both totals only grow, and they keep changing while we add them up,
+    /// so the order of reading matters. Finished counts are read *first*:
+    ///
+    /// - A task that finished was spawned earlier, so it is in the spawned
+    ///   total too (read later). Finished can never exceed spawned.
+    /// - If work remains, some task is queued or running. A running task was
+    ///   spawned but hasn't finished: it makes spawned > finished. A task
+    ///   spawned while we read was spawned by a running task, which is
+    ///   itself still unfinished. Either way the totals differ.
+    ///
+    /// So equal totals mean everything really is done.
+    fn all_done(&self) -> bool {
+        let finished: u64 = self
+            .counters
+            .iter()
+            .map(|c| c.finished.load(Ordering::SeqCst))
+            .sum();
+        let spawned: u64 = self
+            .counters
+            .iter()
+            .map(|c| c.spawned.load(Ordering::SeqCst))
+            .sum();
+        finished == spawned
     }
 }
 
@@ -141,16 +177,20 @@ fn worker_loop(shared: Arc<Shared>, me: usize) {
     loop {
         if let Some(task) = shared.find_task(me) {
             idle_rounds = 0;
-            shared.run(task);
+            shared.run(task, me);
             continue;
         }
-        if shared.shutting_down.load(Ordering::SeqCst) && shared.pending.load(Ordering::SeqCst) == 0
-        {
+        if shared.shutting_down.load(Ordering::SeqCst) && shared.all_done() {
             break;
         }
         // Nothing found: spin briefly (new work often appears within
-        // microseconds in fork-join), then sleep until woken.
+        // microseconds in fork-join), then sleep until woken. The first time
+        // a worker runs out of work, it wakes `wait` callers so they can
+        // check whether everything is done.
         idle_rounds += 1;
+        if idle_rounds == 1 {
+            shared.wake.notify_all();
+        }
         if idle_rounds < 64 {
             thread::yield_now();
         } else {
@@ -179,13 +219,11 @@ impl StealPool {
             deques: (0..workers)
                 .map(|_| CachePadded(Mutex::new(VecDeque::new())))
                 .collect(),
-            pending: AtomicUsize::new(0),
+            counters: (0..=workers).map(|_| CachePadded::default()).collect(),
             sleep: Mutex::new(()),
             wake: Condvar::new(),
             shutting_down: AtomicBool::new(false),
             next_outside: AtomicUsize::new(0),
-            local: AtomicU64::new(0),
-            stolen: AtomicU64::new(0),
             panicked: AtomicU64::new(0),
         });
         let threads = (0..workers)
@@ -215,15 +253,29 @@ impl StealPool {
     /// Blocks until every spawned task (including tasks they spawned) is done.
     pub fn wait(&self) {
         let mut guard = self.shared.sleep.lock().unwrap();
-        while self.shared.pending.load(Ordering::SeqCst) > 0 {
-            guard = self.shared.wake.wait(guard).unwrap();
+        while !self.shared.all_done() {
+            // Woken when a worker runs out of work; the timeout covers a
+            // wake-up that happened just before we started waiting.
+            guard = self
+                .shared
+                .wake
+                .wait_timeout(guard, Duration::from_millis(1))
+                .unwrap()
+                .0;
         }
     }
 
     pub fn stats(&self) -> StealStats {
+        let sum = |f: fn(&Counters) -> &AtomicU64| -> u64 {
+            self.shared
+                .counters
+                .iter()
+                .map(|c| f(c).load(Ordering::Relaxed))
+                .sum()
+        };
         StealStats {
-            local: self.shared.local.load(Ordering::Relaxed),
-            stolen: self.shared.stolen.load(Ordering::Relaxed),
+            local: sum(|c| &c.local),
+            stolen: sum(|c| &c.stolen),
             panicked: self.shared.panicked.load(Ordering::Relaxed),
         }
     }
