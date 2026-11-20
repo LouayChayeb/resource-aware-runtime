@@ -1,3 +1,4 @@
+use runtime::memory::paged::{HOT_EMPTY_SLABS, PagedSizeClasses};
 use runtime::memory::trace::replay;
 use runtime::{Arena, RawAllocator, SizeClassAllocator, SystemAllocator, Trace};
 
@@ -14,11 +15,26 @@ fn every_allocator_survives_verified_random_traces() {
             Box::new(SystemAllocator),
             Box::new(arena_for(&trace)),
             Box::new(SizeClassAllocator::new(1 << 30)),
+            Box::new(PagedSizeClasses::new(1 << 30)),
         ];
         for allocator in &allocators {
             replay(&trace, allocator.as_ref(), true).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         }
     }
+}
+
+#[test]
+fn the_paged_allocator_gives_everything_back_once_all_is_freed() {
+    let trace = Trace::generate(11, 50_000);
+    let paged = PagedSizeClasses::new(1 << 30);
+    replay(&trace, &paged, true).unwrap();
+    let s = paged.stats();
+    // Every block was freed: no slab serves a class any more, a few are kept
+    // hot, and every other slab's memory went back to the OS.
+    assert_eq!(s.slabs_in_use, 0, "{s:?}");
+    assert_eq!(s.hot_empty, HOT_EMPTY_SLABS);
+    assert_eq!(s.released, s.slabs_touched - HOT_EMPTY_SLABS);
+    assert!(s.slab_reuses > 0, "slabs were reused across classes: {s:?}");
 }
 
 #[test]

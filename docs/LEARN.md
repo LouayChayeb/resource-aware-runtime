@@ -47,6 +47,10 @@ Rust for this part: closures, `FnOnce`, `Send`/`'static`, `Box<dyn ...>`, `Arc`,
 - [ ] **Free lists (intrusive)**: a free block stores the link to the next free block inside itself. Where: `FreeBlock` in `src/memory/size_class.rs`.
 - [ ] **Size classes / segregated fits**: round up to a few sizes, keep one free list per size. Where: `class_index` in `src/memory/size_class.rs`.
 - [ ] **Slabs**: carve one big chunk into equal blocks. Where: `SizeClassAllocator::refill`.
+- [ ] **Free-list sharding (per-slab free lists)**: knowing when a whole slab is empty. Where: `src/memory/paged.rs`.
+- [ ] **Giving memory back to the OS**: `madvise(MADV_DONTNEED)` on empty slabs, and why glibc keeps freed small blocks. Where: `PagedSizeClasses::deallocate`, `examples/memory_return.rs`.
+- [ ] **Hysteresis**: keep a few empty slabs hot so free/alloc loops don't thrash. Where: `HOT_EMPTY_SLABS`.
+- [ ] **Per-block headers vs. size classes**: why glibc used 84 MiB for 61 MiB of blocks. Where: `examples/memory_return.rs`.
 - [ ] **One trait, many implementations**: compare allocators on identical input. Where: `RawAllocator` in `src/memory/allocator.rs`.
 - [ ] **Reproducible workloads (seeded PRNG)**: the same seed gives the same trace. Where: `SplitMix64` and `Trace::generate` in `src/memory/trace.rs`.
 - [ ] **CPU caches**: cache lines, locality, the memory hierarchy

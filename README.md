@@ -27,6 +27,7 @@ src/
     allocator.rs     RawAllocator trait, system allocator
     arena.rs         mmap'd bump arena, per-worker scratch arena
     size_class.rs    size classes with free lists (single thread)
+    paged.rs         size classes with per-slab free lists: returns memory to the OS
     thread_cache.rs  shared size classes with per-thread caches
     global.rs        the thread-cached allocator as #[global_allocator] (feature)
     trace.rs         seeded allocation traces and replay
@@ -83,6 +84,7 @@ cargo run --release                     # main demo
 cargo run --release --example admission # backpressure, admission control, memory budget
 cargo run --release --example scheduling
 cargo run --release --example arena
+cargo run --release --example memory_return  # does freed memory go back to the OS? glibc vs. ours
 cargo run --release --example serve     # live load; metrics at http://127.0.0.1:9898/metrics
 ./scripts/monitoring.sh up              # then open http://localhost:3000 (dashboard "Runtime")
 
