@@ -38,3 +38,7 @@ harness = false
 [[bench]]
 name = "global_alloc"
 harness = false
+
+[[bench]]
+name = "scheduler"
+harness = false

@@ -8,10 +8,10 @@
 //! the whole budget (nothing running). Otherwise every worker would wait
 //! forever. The pool guarantees no single job is bigger than the budget.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::exec::job::Job;
+use crate::exec::job::{Job, JobId};
 
 /// A job waiting in a scheduler.
 pub struct Pending {
@@ -129,9 +129,29 @@ impl Scheduler for SkipAhead {
 /// gains one priority level for every `aging` it has waited, so low-priority
 /// jobs can't wait forever. If the top job doesn't fit, the best job that
 /// does fit may go ahead, limited by `max_skips` as in `SkipAhead`.
+///
+/// Picking costs O(log n): jobs sit in an ordered tree (`BTreeMap`). A tree
+/// needs keys that never change, but aging changes priorities all the time.
+/// The trick is to sort by a *virtual submit time* instead:
+///
+/// ```text
+/// effective(now) = priority + (now - submitted) / aging
+/// a beats b   ⇔  priority_a + (now - submitted_a)/aging > priority_b + (now - submitted_b)/aging
+///             ⇔  submitted_a - priority_a·aging < submitted_b - priority_b·aging
+/// ```
+///
+/// `now` cancels out: the job with the smallest `submitted - priority·aging`
+/// is always the best one, at any moment. So that is the key. A High job
+/// (priority 2) behaves as if it had arrived `2·aging` earlier than it did.
+///
+/// Unlike `PriorityAgingScan`, aging is continuous rather than in whole
+/// levels, so the exact moment an old Low job overtakes a new High one can
+/// differ by up to one `aging` interval.
 pub struct PriorityAging {
-    queue: Vec<Pending>,
-    aging: Duration,
+    queue: BTreeMap<(i128, i128, JobId), Pending>,
+    /// Times are measured from here so they fit in a signed number.
+    origin: Instant,
+    aging_nanos: i128,
     max_skips: u32,
 }
 
@@ -139,6 +159,73 @@ impl PriorityAging {
     pub fn new(aging: Duration, max_skips: u32) -> Self {
         assert!(!aging.is_zero(), "aging interval must be greater than zero");
         PriorityAging {
+            queue: BTreeMap::new(),
+            origin: Instant::now(),
+            aging_nanos: aging.as_nanos() as i128,
+            max_skips,
+        }
+    }
+
+    /// Virtual submit time (smaller runs first). Ties go to the job that
+    /// really arrived first, then to the lower id.
+    fn key(&self, p: &Pending) -> (i128, i128, JobId) {
+        let submitted = if p.submitted >= self.origin {
+            (p.submitted - self.origin).as_nanos() as i128
+        } else {
+            -((self.origin - p.submitted).as_nanos() as i128)
+        };
+        let boost = p.job.requirements.priority as i128 * self.aging_nanos;
+        (submitted - boost, submitted, p.job.id)
+    }
+}
+
+impl Scheduler for PriorityAging {
+    fn name(&self) -> &'static str {
+        "priority+aging"
+    }
+
+    fn push(&mut self, job: Pending) {
+        let key = self.key(&job);
+        self.queue.insert(key, job);
+    }
+
+    fn pick(&mut self, free_memory: u64, _now: Instant) -> Option<Pending> {
+        let top = self.queue.first_entry()?;
+        if top.get().fits(free_memory) {
+            return Some(top.remove());
+        }
+        if top.get().skipped >= self.max_skips {
+            return None;
+        }
+        // The best job that fits: walk in priority order. Only happens when
+        // the top job doesn't fit, so the common path stays O(log n).
+        let next = self
+            .queue
+            .iter()
+            .skip(1)
+            .find(|(_, p)| p.fits(free_memory))
+            .map(|(k, _)| *k)?;
+        self.queue.first_entry()?.get_mut().skipped += 1;
+        self.queue.remove(&next)
+    }
+
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+/// The first version of `PriorityAging`: every pick scans the whole queue,
+/// O(n). Kept to compare against (see `benches/scheduler.rs`).
+pub struct PriorityAgingScan {
+    queue: Vec<Pending>,
+    aging: Duration,
+    max_skips: u32,
+}
+
+impl PriorityAgingScan {
+    pub fn new(aging: Duration, max_skips: u32) -> Self {
+        assert!(!aging.is_zero(), "aging interval must be greater than zero");
+        PriorityAgingScan {
             queue: Vec::new(),
             aging,
             max_skips,
@@ -170,9 +257,9 @@ impl PriorityAging {
     }
 }
 
-impl Scheduler for PriorityAging {
+impl Scheduler for PriorityAgingScan {
     fn name(&self) -> &'static str {
-        "priority+aging"
+        "priority+aging (scan)"
     }
 
     fn push(&mut self, job: Pending) {
@@ -248,27 +335,94 @@ mod tests {
         assert_eq!(drain(&mut s, 100), vec![0, 3, 4]);
     }
 
+    /// Both priority schedulers, so every priority test runs on each.
+    fn priority_schedulers(aging: Duration, max_skips: u32) -> Vec<Box<dyn Scheduler>> {
+        vec![
+            Box::new(PriorityAging::new(aging, max_skips)),
+            Box::new(PriorityAgingScan::new(aging, max_skips)),
+        ]
+    }
+
+    fn submitted_at(mut p: Pending, at: Instant) -> Pending {
+        p.submitted = at;
+        p
+    }
+
     #[test]
     fn priority_runs_high_before_normal_before_low() {
-        let mut s = PriorityAging::new(Duration::from_secs(3600), 0);
-        s.push(pending(0, 0, Priority::Low));
-        s.push(pending(1, 0, Priority::Normal));
-        s.push(pending(2, 0, Priority::High));
-        s.push(pending(3, 0, Priority::High));
-        assert_eq!(drain(&mut s, 0), vec![2, 3, 1, 0]);
+        for mut s in priority_schedulers(Duration::from_secs(3600), 0) {
+            s.push(pending(0, 0, Priority::Low));
+            s.push(pending(1, 0, Priority::Normal));
+            s.push(pending(2, 0, Priority::High));
+            s.push(pending(3, 0, Priority::High));
+            assert_eq!(drain(s.as_mut(), 0), vec![2, 3, 1, 0], "{}", s.name());
+        }
     }
 
     #[test]
     fn aging_lets_an_old_low_job_beat_a_new_high_one() {
-        let mut s = PriorityAging::new(Duration::from_millis(10), 0);
-        s.push(pending(0, 0, Priority::Low));
-        s.push(pending(1, 0, Priority::High));
-        // The low job has waited 50 ms (Low 0 + 5 levels = 5), the high job
-        // just arrived (High 2 + 0 levels = 2), so the low job goes first.
         let now = Instant::now();
-        s.queue[0].submitted = now - Duration::from_millis(50);
-        s.queue[1].submitted = now;
-        assert_eq!(s.pick(0, now).unwrap().job.id, 0);
+        for mut s in priority_schedulers(Duration::from_millis(10), 0) {
+            // The low job has waited 50 ms (Low 0 + 5 levels = 5), the high
+            // job just arrived (High 2 + 0 levels = 2): the low job goes first.
+            s.push(submitted_at(
+                pending(0, 0, Priority::Low),
+                now - Duration::from_millis(50),
+            ));
+            s.push(submitted_at(pending(1, 0, Priority::High), now));
+            assert_eq!(s.pick(0, now).unwrap().job.id, 0, "{}", s.name());
+        }
+    }
+
+    #[test]
+    fn a_short_wait_is_not_enough_to_overtake() {
+        let now = Instant::now();
+        for mut s in priority_schedulers(Duration::from_millis(10), 0) {
+            // 5 ms of waiting is half a level: High (2) still wins.
+            s.push(submitted_at(
+                pending(0, 0, Priority::Low),
+                now - Duration::from_millis(5),
+            ));
+            s.push(submitted_at(pending(1, 0, Priority::High), now));
+            assert_eq!(s.pick(0, now).unwrap().job.id, 1, "{}", s.name());
+        }
+    }
+
+    #[test]
+    fn priority_skips_a_job_that_does_not_fit_a_limited_number_of_times() {
+        for mut s in priority_schedulers(Duration::from_secs(3600), 2) {
+            s.push(pending(0, 80, Priority::High));
+            for id in 1..=4 {
+                s.push(pending(id, 10, Priority::Low));
+            }
+            assert_eq!(drain(s.as_mut(), 50), vec![1, 2], "{}", s.name());
+            assert_eq!(drain(s.as_mut(), 100), vec![0, 3, 4], "{}", s.name());
+        }
+    }
+
+    #[test]
+    fn both_priority_schedulers_agree_on_a_random_workload() {
+        // Integer priorities and times far apart from each other, so the
+        // continuous and level-based aging can't disagree.
+        let now = Instant::now();
+        let mut rng = crate::memory::trace::SplitMix64::new(3);
+        let jobs: Vec<(u64, Priority, u64)> = (0..300)
+            .map(|id| {
+                let priority =
+                    [Priority::Low, Priority::Normal, Priority::High][rng.below(3) as usize];
+                (id, priority, rng.below(20) * 1000) // waited, in whole seconds
+            })
+            .collect();
+        let mut orders = Vec::new();
+        for mut s in priority_schedulers(Duration::from_millis(1000), 0) {
+            for &(id, priority, waited_ms) in &jobs {
+                let at = now - Duration::from_millis(waited_ms);
+                s.push(submitted_at(pending(id, 0, priority), at));
+            }
+            orders
+                .push(std::iter::from_fn(|| s.pick(0, now).map(|p| p.job.id)).collect::<Vec<_>>());
+        }
+        assert_eq!(orders[0], orders[1]);
     }
 
     #[test]
@@ -277,6 +431,7 @@ mod tests {
             Box::new(Fifo::default()),
             Box::new(SkipAhead::new(0)),
             Box::new(PriorityAging::new(Duration::from_millis(1), 0)),
+            Box::new(PriorityAgingScan::new(Duration::from_millis(1), 0)),
         ];
         for mut s in policies {
             s.push(pending(0, 100, Priority::Low));

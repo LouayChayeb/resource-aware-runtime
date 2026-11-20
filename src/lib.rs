@@ -18,7 +18,7 @@ pub mod sync;
 
 pub use exec::job::{JobId, JobReport, Outcome, Priority, Requirements, SubmitError};
 pub use exec::pool::{MetricsHandle, PoolConfig, WorkerPool};
-pub use exec::scheduler::{Fifo, PriorityAging, Scheduler, SkipAhead};
+pub use exec::scheduler::{Fifo, PriorityAging, PriorityAgingScan, Scheduler, SkipAhead};
 pub use isolation::cgroup::{CgroupLimits, CgroupStats};
 pub use isolation::process::{ExitKind, ProcessLimits, ProcessReport, run_process};
 pub use measure::http::MetricsServer;

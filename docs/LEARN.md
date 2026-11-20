@@ -72,6 +72,9 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Trait objects for swappable policies**: one interface, several implementations. Where: `trait Scheduler`, `Box<dyn Scheduler>` in `src/exec/pool.rs`.
 - [ ] **Starvation and aging**: a job that is always passed over never runs, so waiting raises its priority. Where: `max_skips` in `SkipAhead`, `effective_priority` in `PriorityAging`.
 - [ ] **Backfilling**: start a smaller job that fits while a big one waits for room. Where: `SkipAhead::pick`.
+- [ ] **Big-O in practice**: an O(n) pick is fine at 10 jobs and 7,500× slower at 100,000. Where: `benches/scheduler.rs`.
+- [ ] **Ordered maps (`BTreeMap`) as priority queues**: O(log n) insert and remove-first, plus in-order walks. Where: `PriorityAging` in `src/exec/scheduler.rs`.
+- [ ] **Turning a time-dependent order into a fixed key (virtual time)**: why `submitted - priority·aging` never needs re-sorting. Where: `PriorityAging::key`.
 - [ ] **Fairness vs. throughput vs. latency trade-offs**. Where: `examples/scheduling.rs`.
 - [ ] **Admission control**: refusing work you can't handle. Where: `try_submit_with` and `SubmitError` in `src/exec/pool.rs` and `src/exec/job.rs`.
 - [ ] **Backpressure**: slowing producers down when queues grow. Where: the `space_free` wait in `WorkerPool::enqueue`.
