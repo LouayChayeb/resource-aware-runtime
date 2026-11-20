@@ -132,6 +132,10 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Crash recovery and liveness checks**: `kill(pid, 0)`, and why reused process ids make it imperfect. Where: `DurableQueue::recover`, `process_alive`.
 - [ ] **At-least-once execution and idempotency**: why a job can run twice, and why jobs must tolerate it. Where: `examples/durable.rs`.
 - [ ] **Retries with a maximum number of attempts**. Where: `DurableQueue::complete`.
+- [ ] **Connection pooling**: why connecting per query is slow and one shared connection serialises everything; sizing a pool. Where: `src/store/pg_pool.rs`, `benches/pg_pool.rs`.
+- [ ] **RAII guards**: a borrowed connection goes back to the pool when it goes out of scope. Where: `PooledClient` and its `Drop`.
+- [ ] **Not holding a lock during slow work**: reserve a slot under the lock, connect outside it. Where: `PgPool::get`.
+- [ ] **Detecting and replacing broken connections**. Where: `is_closed` checks in `PgPool`, test `a_broken_connection_is_replaced`.
 - [ ] **`FOR UPDATE SKIP LOCKED`**: many runners pulling from one table without waiting for each other. Where: `PgQueue::claim` in `src/store/pg_queue.rs`.
 - [ ] **Leases and heartbeats**: ownership that expires unless renewed, for runners on other machines. Where: `lease_until`, `PgQueue::heartbeat`, `run_queue`.
 - [ ] **Fencing**: a runner that lost its lease can't overwrite the new owner's result. Where: `WHERE runner = $2` in `PgQueue::complete`, test `a_runner_that_lost_its_lease_cannot_complete_the_job`.

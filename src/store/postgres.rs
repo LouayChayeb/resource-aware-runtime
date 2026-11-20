@@ -5,16 +5,16 @@
 //! - Every statement is a network round trip. Saving a batch row by row costs
 //!   one round trip per row, so `record` sends the whole batch as arrays in a
 //!   single `INSERT ... SELECT FROM UNNEST(...)` statement instead.
-//! - Many connections can write at once. Each `PgStore` is one connection;
+//! - Many connections can write at once. Each `PgStore` keeps a pool of them;
 //!   several of them (threads, processes, machines) can share one database.
 //! - Several programs may start at the same moment and all try to create the
 //!   schema. A transaction-level advisory lock makes them take turns.
 //! - Each store works inside its own PostgreSQL *schema* (a namespace of
 //!   tables), so tests can use a fresh, empty one each and drop it after.
 
-use std::sync::Mutex;
+use std::time::Duration;
 
-use postgres::{Client, NoTls};
+use super::pg_pool::PgPool;
 
 use super::{HistoryStore, JobRecord, JobRow, NameStats, RunId, StoreResult, from_micros};
 use crate::exec::job::JobReport;
@@ -57,11 +57,14 @@ const MIGRATIONS: &[&str] = &[
 ];
 
 pub struct PgStore {
-    // A `postgres::Client` is one connection. It can move between threads but
-    // not be shared, hence the Mutex.
-    client: Mutex<Client>,
+    // Each method borrows a connection, so threads sharing one store run
+    // their queries in parallel, up to the pool's size.
+    pool: PgPool,
     schema: String,
 }
+
+/// Connections a `PgStore` keeps open at most, unless set otherwise.
+pub const DEFAULT_POOL_SIZE: usize = 4;
 
 /// The database URL from `RAE_DATABASE_URL`, or the local default.
 pub fn database_url() -> String {
@@ -73,6 +76,14 @@ impl PgStore {
     /// needed. Schema names can't be passed as query parameters, so only
     /// lowercase letters, digits and `_` are accepted.
     pub fn connect(url: &str, schema: &str) -> StoreResult<Self> {
+        Self::connect_with_pool_size(url, schema, DEFAULT_POOL_SIZE)
+    }
+
+    pub fn connect_with_pool_size(
+        url: &str,
+        schema: &str,
+        connections: usize,
+    ) -> StoreResult<Self> {
         let valid = !schema.is_empty()
             && schema
                 .chars()
@@ -81,10 +92,14 @@ impl PgStore {
             return Err(format!("invalid schema name {schema:?}").into());
         }
 
-        let mut client = Client::connect(url, NoTls)?;
-        // Unqualified table names in this session now mean `schema.table`.
-        client.batch_execute(&format!("SET search_path TO {schema}"))?;
+        // Every connection the pool opens starts in this store's schema:
+        // unqualified table names then mean `schema.table`.
+        let set_path = format!("SET search_path TO {schema}");
+        let pool = PgPool::new(url, connections, Duration::from_secs(30), move |c| {
+            c.batch_execute(&set_path)
+        });
 
+        let mut client = pool.get()?;
         let mut tx = client.transaction()?;
         // Held until commit: concurrent starters migrate one after another.
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])?;
@@ -106,9 +121,10 @@ impl PgStore {
             )?;
         }
         tx.commit()?;
+        drop(client);
 
         Ok(PgStore {
-            client: Mutex::new(client),
+            pool,
             schema: schema.to_string(),
         })
     }
@@ -117,8 +133,13 @@ impl PgStore {
         &self.schema
     }
 
+    /// The connection pool behind this store.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub fn schema_version(&self) -> StoreResult<i32> {
-        let row = self.client.lock().unwrap().query_one(
+        let row = self.pool.get()?.query_one(
             "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
             &[],
         )?;
@@ -127,15 +148,16 @@ impl PgStore {
 
     /// Deletes this store's schema and every table in it.
     pub fn drop_schema(self) -> StoreResult<()> {
-        let mut client = self.client.into_inner().unwrap();
-        client.batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema))?;
+        self.pool
+            .get()?
+            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema))?;
         Ok(())
     }
 
     /// Saves reports with one INSERT per row (one network round trip each),
     /// inside a transaction. Only here to measure the difference; use `record`.
     pub fn record_row_by_row(&self, run: RunId, reports: &[JobReport]) -> StoreResult<()> {
-        let mut client = self.client.lock().unwrap();
+        let mut client = self.pool.get()?;
         let mut tx = client.transaction()?;
         let stmt = tx.prepare(
             "INSERT INTO jobs (run_id, job_id, name, priority, reserved_bytes, waited_us,
@@ -176,7 +198,7 @@ impl HistoryStore for PgStore {
     }
 
     fn start_run(&self, workers: usize, scheduler: &str, label: &str) -> StoreResult<RunId> {
-        let row = self.client.lock().unwrap().query_one(
+        let row = self.pool.get()?.query_one(
             "INSERT INTO runs (workers, scheduler, label) VALUES ($1, $2, $3) RETURNING id",
             &[&(workers as i64), &scheduler, &label],
         )?;
@@ -206,7 +228,7 @@ impl HistoryStore for PgStore {
         let exit: Vec<Option<&str>> = records.iter().map(|r| r.exit.as_deref()).collect();
         let max_rss: Vec<Option<i64>> = records.iter().map(|r| r.max_rss_bytes).collect();
 
-        self.client.lock().unwrap().execute(
+        self.pool.get()?.execute(
             "INSERT INTO jobs (run_id, job_id, name, priority, reserved_bytes, waited_us,
                                ran_us, cpu_us, allocated_bytes, peak_bytes, outcome, error,
                                exit, max_rss_bytes)
@@ -223,7 +245,7 @@ impl HistoryStore for PgStore {
     }
 
     fn runs(&self) -> StoreResult<Vec<(RunId, String, u64)>> {
-        let rows = self.client.lock().unwrap().query(
+        let rows = self.pool.get()?.query(
             "SELECT r.id, r.label, COUNT(j.job_id)
              FROM runs r LEFT JOIN jobs j ON j.run_id = r.id
              GROUP BY r.id ORDER BY r.id",
@@ -236,7 +258,7 @@ impl HistoryStore for PgStore {
     }
 
     fn outcome_counts(&self, run: RunId) -> StoreResult<Vec<(String, u64)>> {
-        let rows = self.client.lock().unwrap().query(
+        let rows = self.pool.get()?.query(
             "SELECT outcome, COUNT(*) FROM jobs WHERE run_id = $1
              GROUP BY outcome ORDER BY outcome",
             &[&run],
@@ -248,7 +270,7 @@ impl HistoryStore for PgStore {
     }
 
     fn slowest(&self, n: usize) -> StoreResult<Vec<JobRow>> {
-        let rows = self.client.lock().unwrap().query(
+        let rows = self.pool.get()?.query(
             "SELECT run_id, job_id, name, waited_us, ran_us, outcome, error
              FROM jobs ORDER BY ran_us DESC, run_id, job_id LIMIT $1",
             &[&(n as i64)],
@@ -270,7 +292,7 @@ impl HistoryStore for PgStore {
     fn stats_by_name(&self) -> StoreResult<Vec<NameStats>> {
         // COUNT(*) FILTER (WHERE ...) is PostgreSQL's way of counting only
         // the rows that match; AVG returns NUMERIC, so cast to a float.
-        let rows = self.client.lock().unwrap().query(
+        let rows = self.pool.get()?.query(
             "SELECT name, COUNT(*), COUNT(*) FILTER (WHERE outcome <> 'completed'),
                     AVG(waited_us)::FLOAT8, AVG(ran_us)::FLOAT8, MAX(ran_us)
              FROM jobs GROUP BY name
@@ -291,7 +313,7 @@ impl HistoryStore for PgStore {
     }
 
     fn error_of(&self, run: RunId, job: u64) -> StoreResult<Option<Option<String>>> {
-        let row = self.client.lock().unwrap().query_opt(
+        let row = self.pool.get()?.query_opt(
             "SELECT error FROM jobs WHERE run_id = $1 AND job_id = $2",
             &[&run, &(job as i64)],
         )?;

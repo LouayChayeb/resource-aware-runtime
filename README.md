@@ -37,6 +37,7 @@ src/
     mod.rs           HistoryStore trait, shared row types
     sqlite.rs        SQLite: a file, no server
     postgres.rs      PostgreSQL: a server, many concurrent writers
+    pg_pool.rs       PostgreSQL connection pool (used by the PostgreSQL store)
     queue.rs         JobQueue trait; durable queue in SQLite: claims, retries, crash recovery
     pg_queue.rs      durable queue in PostgreSQL: SKIP LOCKED, leases, fencing
     runner.rs        feeds any JobQueue into the worker pool, renewing leases
@@ -100,6 +101,7 @@ cargo bench --bench queues              # Mutex<VecDeque> vs. lock-free RingQueu
 cargo bench --bench false_sharing       # packed vs. cache-line-padded counters
 cargo bench --bench scheduler           # O(n) scan vs. O(log n) tree per scheduling decision
 cargo bench --bench steal               # central queue vs. work stealing on fork-join work
+cargo bench --bench pg_pool             # shared connection vs. connect per query vs. pools (needs PostgreSQL)
 cargo bench --bench global_alloc        # glibc under every allocation...
 cargo bench --bench global_alloc --features thread-cache-alloc   # ...vs. this crate's allocator
 
