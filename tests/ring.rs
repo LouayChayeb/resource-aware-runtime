@@ -1,5 +1,8 @@
 //! Many threads pushing and popping at once: every value must come out
 //! exactly once, and each producer's values in the order it pushed them.
+//!
+//! Waiting threads yield their core instead of spinning, so the tests stay
+//! fast on machines with fewer cores than test threads (like CI runners).
 
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,7 +42,7 @@ fn every_value_arrives_exactly_once_and_in_order_per_producer() {
                     // Full: take the value back and retry.
                     while let Err(v) = queue.push(value) {
                         value = v;
-                        std::hint::spin_loop();
+                        thread::yield_now();
                     }
                 }
             });
@@ -56,7 +59,7 @@ fn every_value_arrives_exactly_once_and_in_order_per_producer() {
                                 mine.push(v);
                                 popped.fetch_add(1, Ordering::Relaxed);
                             }
-                            None => std::hint::spin_loop(),
+                            None => thread::yield_now(),
                         }
                     }
                     mine
@@ -109,7 +112,7 @@ fn boxed_values_are_neither_lost_nor_freed_twice() {
                     let mut value = Box::new(t * 10_000 + i);
                     while let Err(v) = queue.push(value) {
                         value = v;
-                        std::hint::spin_loop();
+                        thread::yield_now();
                     }
                 }
             });
@@ -123,7 +126,7 @@ fn boxed_values_are_neither_lost_nor_freed_twice() {
                             sum.fetch_add(*v, Ordering::Relaxed);
                             break;
                         }
-                        std::hint::spin_loop();
+                        thread::yield_now();
                     }
                 }
             });

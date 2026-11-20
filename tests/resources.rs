@@ -23,10 +23,15 @@ fn spin_for(d: Duration) {
 fn sleeping_uses_almost_no_cpu() {
     let r = run_one(|| thread::sleep(Duration::from_millis(100)));
     assert!(r.ran >= Duration::from_millis(100));
+    // A spinning job is on the CPU ~100% of its run time; a sleeping one
+    // should be on it for a small fraction. Not ~0: Linux charges CPU time in
+    // coarse ticks, and on a busy machine (4-core CI runners, many test
+    // threads) a thread that just woke up can be charged a few ticks.
     assert!(
-        r.usage.cpu < Duration::from_millis(10),
-        "cpu = {:?}",
-        r.usage.cpu
+        r.usage.cpu < r.ran / 4,
+        "cpu = {:?} of {:?} run time",
+        r.usage.cpu,
+        r.ran
     );
 }
 

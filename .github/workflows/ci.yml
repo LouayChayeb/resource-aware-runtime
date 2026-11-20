@@ -1,0 +1,77 @@
+# Runs on every push and pull request: formatting, lints, and the full test
+# suite in debug and release, with a PostgreSQL server so the PostgreSQL
+# history tests run for real. (The cgroup tests skip themselves here: the
+# runner doesn't start jobs inside a delegated cgroup.)
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch cancels the older, still-running check.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:18.1
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        # Same address the code expects locally (scripts/postgres.sh).
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # Reuses compiled dependencies between runs.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests (debug)
+        run: cargo test
+
+      - name: Tests (release)
+        run: cargo test --release
+
+      # Everything again with the crate's own allocator under every Box, Vec
+      # and String: any allocator bug shows up as failures all over the suite.
+      - name: Lints and tests with the crate's global allocator
+        run: |
+          cargo clippy --all-targets --features thread-cache-alloc -- -D warnings
+          cargo test --release --features thread-cache-alloc
+
+      - name: PostgreSQL tests really ran
+        # The PostgreSQL tests pass by skipping when no server is reachable.
+        # Here a server is required, so a skip counts as a failure.
+        run: |
+          out=$(cargo test --release --test postgres -- --nocapture 2>&1)
+          echo "$out"
+          if echo "$out" | grep -q "skipped:"; then
+            echo "PostgreSQL tests were skipped" >&2
+            exit 1
+          fi
+
+      - name: Examples and benchmarks build
+        run: cargo build --release --examples --benches
