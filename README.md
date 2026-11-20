@@ -17,6 +17,7 @@ src/
     job.rs           Job, Requirements, Priority, JobReport, Outcome
     pool.rs          WorkerPool: workers, bounded queue, memory budget
     scheduler.rs     Scheduler trait: Fifo, SkipAhead, PriorityAging (O(log n))
+    steal.rs         StealPool: work-stealing executor for fork-join tasks
   measure/         measuring jobs
     resources.rs     per-job CPU time and heap use (counting global allocator)
     stats.rs         throughput, P50/P95/P99
@@ -81,6 +82,7 @@ cargo bench --bench threads             # locked vs. thread-cached allocation
 cargo bench --bench queues              # Mutex<VecDeque> vs. lock-free RingQueue
 cargo bench --bench false_sharing       # packed vs. cache-line-padded counters
 cargo bench --bench scheduler           # O(n) scan vs. O(log n) tree per scheduling decision
+cargo bench --bench steal               # central queue vs. work stealing on fork-join work
 cargo bench --bench global_alloc        # glibc under every allocation...
 cargo bench --bench global_alloc --features thread-cache-alloc   # ...vs. this crate's allocator
 

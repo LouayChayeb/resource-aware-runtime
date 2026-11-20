@@ -68,6 +68,9 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 
 ## 4. Resources and scheduling
 
+- [ ] **Work stealing**: per-worker deques, LIFO for the owner, FIFO for thieves, and why steals stay rare in fork-join work. Where: `src/exec/steal.rs`, `benches/steal.rs`.
+- [ ] **Fork-join parallelism**: split work recursively into tasks that spawn tasks. Where: `sum` and `tree` in `benches/steal.rs`.
+- [ ] **Lost wake-ups**: why `wait` and the last finishing task both hold the same mutex around the condition variable. Where: `Shared::run` and `StealPool::wait`.
 - [ ] **Scheduling policies**: FIFO, priority, round robin, fair share, work stealing. Where: `src/exec/scheduler.rs` has FIFO, skip-ahead and priority.
 - [ ] **Trait objects for swappable policies**: one interface, several implementations. Where: `trait Scheduler`, `Box<dyn Scheduler>` in `src/exec/pool.rs`.
 - [ ] **Starvation and aging**: a job that is always passed over never runs, so waiting raises its priority. Where: `max_skips` in `SkipAhead`, `effective_priority` in `PriorityAging`.
