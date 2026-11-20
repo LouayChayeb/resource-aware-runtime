@@ -1,0 +1,252 @@
+//! `raed`: the runtime as a long-running service.
+//!
+//! ```text
+//!   HTTP client ──POST /jobs──> durable queue (SQLite) ──claim──> worker pool
+//!                                     ^                               │
+//!                    GET /jobs ───────┘          history (SQLite) <───┘ every report
+//!                    GET /metrics ──────────────> pool metrics
+//! ```
+//!
+//! Jobs are process jobs. They are stored before `POST /jobs` answers, so a
+//! job accepted by the API survives a crash or restart of the service.
+//!
+//! Shutdown is graceful: `stop` (or SIGINT / SIGTERM in the `raed` binary)
+//! makes the API refuse new jobs (503), the runner stops claiming, jobs
+//! already running finish and are recorded, then everything exits. Jobs still
+//! queued stay in the queue for the next start.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::exec::pool::{MetricsHandle, WorkerPool};
+use crate::isolation::cgroup::CgroupLimits;
+use crate::isolation::process::ProcessLimits;
+use crate::measure::http::{HttpServer, Request, Response, metrics_route};
+use crate::store::queue::{DurableQueue, ProcessSpec, QueueEntry};
+use crate::store::runner::{RunnerStats, serve_queue};
+use crate::store::sqlite::SqliteStore;
+use crate::store::{HistoryStore, StoreResult};
+
+#[derive(Debug, Clone)]
+pub struct ServiceConfig {
+    /// Where the API listens, e.g. "127.0.0.1:7878" (port 0: any free port).
+    pub listen: String,
+    pub queue_path: PathBuf,
+    pub history_path: PathBuf,
+    pub workers: usize,
+    /// Tries per job before it is marked failed.
+    pub max_attempts: u32,
+}
+
+/// Body of `POST /jobs`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitJob {
+    pub name: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub limits: LimitsJson,
+}
+
+/// Optional limits in `POST /jobs`; all absent means none.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsJson {
+    pub memory_bytes: Option<u64>,
+    pub cpu_seconds: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub cgroup_memory_bytes: Option<u64>,
+    pub cgroup_cpu_percent: Option<u32>,
+    pub cgroup_max_pids: Option<u64>,
+}
+
+impl From<LimitsJson> for ProcessLimits {
+    fn from(l: LimitsJson) -> Self {
+        ProcessLimits {
+            memory: l.memory_bytes,
+            cpu_seconds: l.cpu_seconds,
+            wall_timeout: l.timeout_ms.map(Duration::from_millis),
+            cgroup: CgroupLimits {
+                memory_max: l.cgroup_memory_bytes,
+                cpu_percent: l.cgroup_cpu_percent,
+                max_pids: l.cgroup_max_pids,
+            },
+        }
+    }
+}
+
+/// A job as the API shows it.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobView {
+    pub id: i64,
+    pub name: String,
+    pub state: String,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+impl From<QueueEntry> for JobView {
+    fn from(e: QueueEntry) -> Self {
+        JobView {
+            id: e.id,
+            name: e.name,
+            state: e.state,
+            attempts: e.attempts,
+            last_error: e.last_error,
+        }
+    }
+}
+
+pub struct Service {
+    http: Option<HttpServer>,
+    stop: Arc<AtomicBool>,
+    runner: Option<JoinHandle<StoreResult<RunnerStats>>>,
+}
+
+impl Service {
+    pub fn start(config: ServiceConfig) -> StoreResult<Service> {
+        let queue = Arc::new(DurableQueue::open(&config.queue_path, config.max_attempts)?);
+        let history = SqliteStore::open(&config.history_path)?;
+        let mut pool = WorkerPool::new(config.workers);
+        let metrics = pool.metrics_handle();
+        let run = history.start_run(config.workers, pool.scheduler_name(), "raed")?;
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let runner = {
+            let (queue, stop) = (Arc::clone(&queue), Arc::clone(&stop));
+            let in_flight = config.workers * 2;
+            thread::Builder::new()
+                .name("runner".into())
+                .spawn(move || {
+                    let stats = serve_queue(
+                        &*queue,
+                        &mut pool,
+                        in_flight,
+                        &|| stop.load(Ordering::SeqCst),
+                        false,
+                        &mut |report| {
+                            if let Err(e) = history.record(run, std::slice::from_ref(report)) {
+                                eprintln!("raed: could not save job {}: {e}", report.id);
+                            }
+                        },
+                    );
+                    pool.shutdown();
+                    stats
+                })?
+        };
+
+        let http = {
+            let stop = Arc::clone(&stop);
+            HttpServer::start(&config.listen, move |req| {
+                route(req, &queue, &metrics, &stop)
+            })?
+        };
+
+        Ok(Service {
+            http: Some(http),
+            stop,
+            runner: Some(runner),
+        })
+    }
+
+    pub fn addr(&self) -> std::net::SocketAddr {
+        self.http.as_ref().unwrap().addr()
+    }
+
+    /// Asks for a graceful stop; `wait` completes it.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Waits for running jobs to finish, then shuts the API down.
+    pub fn wait(mut self) -> StoreResult<RunnerStats> {
+        let stats = self
+            .runner
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| "runner thread panicked")??;
+        self.http.take(); // stops the HTTP server
+        Ok(stats)
+    }
+}
+
+fn route(
+    req: &Request,
+    queue: &DurableQueue,
+    metrics: &MetricsHandle,
+    stop: &AtomicBool,
+) -> Response {
+    let stopping = stop.load(Ordering::SeqCst);
+    let path = req.path.as_str();
+    let result: StoreResult<Response> = match (req.method.as_str(), path) {
+        ("GET", "/metrics") => Ok(metrics_route(req, metrics)),
+        ("GET", "/health") if stopping => Ok(Response::text(503, "stopping\n")),
+        ("GET", "/health") => Ok(Response::text(200, "ok\n")),
+        ("POST", "/jobs") if stopping => {
+            Ok(Response::text(503, "shutting down, not accepting jobs\n"))
+        }
+        ("POST", "/jobs") => submit(&req.body, queue),
+        ("GET", "/jobs") => queue
+            .entries()
+            .map(|e| Response::json(200, &e.into_iter().map(JobView::from).collect::<Vec<_>>())),
+        ("GET", _) if path.starts_with("/jobs/") => match path["/jobs/".len()..].parse::<i64>() {
+            Err(_) => Ok(Response::text(400, "job id must be a number\n")),
+            Ok(id) => queue.entries().map(|entries| {
+                entries
+                    .into_iter()
+                    .find(|e| e.id == id)
+                    .map_or_else(Response::not_found, |e| {
+                        Response::json(200, &JobView::from(e))
+                    })
+            }),
+        },
+        ("GET", _) => Ok(Response::not_found()),
+        _ => Ok(Response::text(405, "method not allowed\n")),
+    };
+    result.unwrap_or_else(|e| Response::text(500, format!("{e}\n")))
+}
+
+fn submit(body: &[u8], queue: &DurableQueue) -> StoreResult<Response> {
+    let job: SubmitJob = match serde_json::from_slice(body) {
+        Ok(job) => job,
+        Err(e) => return Ok(Response::text(400, format!("invalid job: {e}\n"))),
+    };
+    if job.name.is_empty() || job.program.is_empty() {
+        return Ok(Response::text(400, "name and program must not be empty\n"));
+    }
+    let spec = ProcessSpec {
+        program: job.program,
+        args: job.args,
+        limits: job.limits.into(),
+    };
+    let id = queue.enqueue(&job.name, &spec)?;
+    #[derive(Serialize)]
+    struct Created {
+        id: i64,
+    }
+    Ok(Response::json(201, &Created { id }))
+}
+
+/// Makes SIGINT (Ctrl+C) and SIGTERM set the returned flag instead of
+/// killing the process, so the program can shut down gracefully.
+pub fn stop_on_signals() -> &'static AtomicBool {
+    static STOP: AtomicBool = AtomicBool::new(false);
+    extern "C" fn on_signal(_: libc::c_int) {
+        // Only async-signal-safe work is allowed here: an atomic store is.
+        STOP.store(true, Ordering::SeqCst);
+    }
+    // SAFETY: the handler only performs an atomic store.
+    unsafe {
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+    }
+    &STOP
+}

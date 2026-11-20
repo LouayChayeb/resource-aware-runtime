@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::StoreResult;
 use super::queue::JobQueue;
-use crate::exec::job::{JobId, Outcome, Requirements};
+use crate::exec::job::{JobId, JobReport, Outcome, Requirements};
 use crate::exec::pool::WorkerPool;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,21 @@ pub fn run_queue(
     pool: &mut WorkerPool,
     in_flight: usize,
 ) -> StoreResult<RunnerStats> {
+    serve_queue(queue, pool, in_flight, &|| false, true, &mut |_| {})
+}
+
+/// Like `run_queue`, for a long-running service: keeps waiting for new jobs
+/// (unless `exit_when_empty`) until `stop()` returns true. Then it stops
+/// claiming, lets the jobs already running finish and be recorded, and
+/// returns. `on_report` sees every finished job's report.
+pub fn serve_queue(
+    queue: &dyn JobQueue,
+    pool: &mut WorkerPool,
+    in_flight: usize,
+    stop: &dyn Fn() -> bool,
+    exit_when_empty: bool,
+    on_report: &mut dyn FnMut(&JobReport),
+) -> StoreResult<RunnerStats> {
     let mut stats = RunnerStats {
         recovered: queue.recover()?,
         ..Default::default()
@@ -40,7 +55,8 @@ pub fn run_queue(
     let mut last_heartbeat = Instant::now();
 
     loop {
-        if running.len() < in_flight {
+        let stopping = stop();
+        if !stopping && running.len() < in_flight {
             for job in queue.claim(in_flight - running.len())? {
                 let name = format!("{} (attempt {})", job.name, job.attempt);
                 let pool_id = pool.submit_process(
@@ -77,9 +93,13 @@ pub fn run_queue(
             } else {
                 stats.failed_attempts += 1;
             }
+            on_report(report);
         }
 
         if running.is_empty() {
+            if stopping {
+                return Ok(stats);
+            }
             // Nothing in flight: stop if there is nothing left to claim
             // (retried jobs are back in `queued` and get claimed above).
             let queued = queue
@@ -87,7 +107,11 @@ pub fn run_queue(
                 .into_iter()
                 .any(|(state, n)| state == "queued" && n > 0);
             if !queued {
-                return Ok(stats);
+                if exit_when_empty {
+                    return Ok(stats);
+                }
+                // A service waits for new work; check the queue now and then.
+                thread::sleep(Duration::from_millis(20));
             }
         } else if finished.is_empty() {
             thread::sleep(Duration::from_millis(2));

@@ -13,6 +13,7 @@ pub mod exec;
 pub mod isolation;
 pub mod measure;
 pub mod memory;
+pub mod service;
 pub mod store;
 pub mod sync;
 

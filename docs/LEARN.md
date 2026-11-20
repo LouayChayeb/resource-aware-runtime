@@ -144,4 +144,10 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Provisioning**: Grafana data sources and dashboards defined as files, not clicked together. Where: `monitoring/grafana/provisioning/`.
 - [ ] **Containers and host networking**: why `--network host` lets Prometheus reach `127.0.0.1:9898`. Where: `scripts/monitoring.sh`.
 - [ ] **Lock-free counters (relaxed atomics)**: why `Ordering::Relaxed` is enough for independent counters. Where: `worker_loop` in `src/exec/pool.rs`.
+- [ ] **Composing a service**: API, durable queue, workers and history as one process. Where: `src/service.rs`, `src/bin/raed.rs`.
+- [ ] **REST-style JSON APIs**: methods, paths, status codes (201, 400, 404, 405, 503), validating input. Where: `route` and `submit` in `src/service.rs`.
+- [ ] **Serialization with serde**: deriving JSON conversion, rejecting unknown fields. Where: `SubmitJob`, `JobView` in `src/service.rs`.
+- [ ] **HTTP request bodies**: `Content-Length` and reading exactly that many bytes. Where: `serve` in `src/measure/http.rs`.
+- [ ] **Graceful shutdown**: stop accepting, drain in-flight work, keep the rest for next start. Where: `Service::stop`/`wait`, `serve_queue`, test `stopping_lets_running_jobs_finish_and_keeps_queued_ones`.
+- [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`

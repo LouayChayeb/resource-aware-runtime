@@ -43,6 +43,8 @@ src/
   sync/            concurrency building blocks
     mod.rs           CachePadded: one value per cache line
     ring.rs          RingQueue: lock-free bounded multi-producer, multi-consumer queue
+  service.rs       raed: HTTP job API + durable queue + pool + history, graceful shutdown
+  bin/raed.rs      the runtime daemon
   bin/hog.rs       misbehaving program used by tests and examples
 examples/          demos of one feature each
 benches/           benchmarks
@@ -54,7 +56,22 @@ monitoring/        Prometheus config, Grafana data source and dashboard
 docs/LEARN.md      the concepts, with where each one lives in the code
 ```
 
-## Run
+## Run the service
+
+```bash
+cargo run --release --bin raed          # API on http://127.0.0.1:7878, data in ./raed-data
+curl -X POST localhost:7878/jobs -d '{"name":"hello","program":"echo","args":["hi"]}'
+curl -X POST localhost:7878/jobs -d '{"name":"capped","program":"sh","args":["-c","sleep 5"],"limits":{"timeout_ms":1000}}'
+curl localhost:7878/jobs                # every job with its state and attempts
+curl localhost:7878/jobs/1
+curl localhost:7878/metrics             # Prometheus metrics
+```
+
+Ctrl+C (or SIGTERM) stops it gracefully: running jobs finish, queued jobs stay for the next start.
+Limits in `POST /jobs`: `memory_bytes`, `cpu_seconds`, `timeout_ms`, `cgroup_memory_bytes`,
+`cgroup_cpu_percent`, `cgroup_max_pids` (cgroup limits need `./scripts/delegated.sh`).
+
+## Run everything else
 
 ```bash
 cargo test                              # all tests (cgroup and PostgreSQL tests skip themselves

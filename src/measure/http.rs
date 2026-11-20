@@ -1,10 +1,9 @@
-//! A tiny HTTP server for one endpoint, `GET /metrics`, built directly on
-//! `std::net`. Prometheus scrapes it every few seconds; a browser or `curl`
-//! can read it too.
+//! A tiny HTTP/1.1 server built directly on `std::net`, used for
+//! `GET /metrics` and for the `raed` job API.
 //!
 //! It handles one request at a time and closes each connection after
-//! answering (`Connection: close`). That is plenty for a scraper that calls
-//! every few seconds, and keeps the code small.
+//! answering (`Connection: close`). That is plenty for a metrics scraper and
+//! a small control API, and keeps the code small.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -16,18 +15,74 @@ use std::time::Duration;
 use crate::exec::pool::MetricsHandle;
 
 /// Content type Prometheus expects for its text format.
-const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+pub const PROMETHEUS_TEXT: &str = "text/plain; version=0.0.4; charset=utf-8";
+/// Largest request body accepted.
+const MAX_BODY: usize = 1 << 20;
 
-pub struct MetricsServer {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: String,
+}
+
+impl Response {
+    pub fn text(status: u16, body: impl Into<String>) -> Self {
+        Response {
+            status,
+            content_type: "text/plain; charset=utf-8",
+            body: body.into(),
+        }
+    }
+
+    pub fn json(status: u16, value: &impl serde::Serialize) -> Self {
+        Response {
+            status,
+            content_type: "application/json",
+            body: serde_json::to_string_pretty(value).unwrap_or_default() + "\n",
+        }
+    }
+
+    pub fn not_found() -> Self {
+        Response::text(404, "not found\n")
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Unknown",
+    }
+}
+
+/// Serves requests on a background thread until dropped.
+pub struct HttpServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl MetricsServer {
+impl HttpServer {
     /// Starts serving on `addr` (e.g. "127.0.0.1:9898", or port 0 for any
-    /// free port) in a background thread.
-    pub fn start(addr: &str, metrics: MetricsHandle) -> io::Result<Self> {
+    /// free port). `handler` answers every request.
+    pub fn start(
+        addr: &str,
+        handler: impl Fn(&Request) -> Response + Send + 'static,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         // Non-blocking accept, so the thread can notice `stop` between
         // connections instead of waiting forever for the next one.
@@ -37,25 +92,20 @@ impl MetricsServer {
 
         let thread = {
             let stop = Arc::clone(&stop);
-            thread::Builder::new()
-                .name("metrics-http".into())
-                .spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                // A broken client only affects its own request.
-                                let _ = handle(stream, &metrics);
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(10));
-                            }
-                            Err(_) => thread::sleep(Duration::from_millis(10)),
+            thread::Builder::new().name("http".into()).spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        // A broken client only affects its own request.
+                        Ok((stream, _)) => {
+                            let _ = serve(stream, &handler);
                         }
+                        Err(_) => thread::sleep(Duration::from_millis(10)),
                     }
-                })?
+                }
+            })?
         };
 
-        Ok(MetricsServer {
+        Ok(HttpServer {
             addr,
             stop,
             thread: Some(thread),
@@ -68,7 +118,7 @@ impl MetricsServer {
     }
 }
 
-impl Drop for MetricsServer {
+impl Drop for HttpServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
@@ -77,57 +127,124 @@ impl Drop for MetricsServer {
     }
 }
 
-/// Reads one request and answers it.
-fn handle(mut stream: TcpStream, metrics: &MetricsHandle) -> io::Result<()> {
+/// Serves `GET /metrics` for a pool.
+pub struct MetricsServer(HttpServer);
+
+impl MetricsServer {
+    pub fn start(addr: &str, metrics: MetricsHandle) -> io::Result<Self> {
+        HttpServer::start(addr, move |req| metrics_route(req, &metrics)).map(MetricsServer)
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.0.addr()
+    }
+}
+
+/// Answers `GET /metrics`; anything else is 404 (or 405 for non-GET).
+pub fn metrics_route(req: &Request, metrics: &MetricsHandle) -> Response {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/metrics") => Response {
+            status: 200,
+            content_type: PROMETHEUS_TEXT,
+            body: metrics.render(),
+        },
+        ("GET", _) => Response::text(404, "try /metrics\n"),
+        _ => Response::text(405, "only GET\n"),
+    }
+}
+
+/// Position just past the blank line that ends the headers.
+fn header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+/// Reads one request, answers it.
+fn serve(mut stream: TcpStream, handler: &impl Fn(&Request) -> Response) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
 
-    // Read until the blank line that ends the headers (we ignore any body).
-    let mut request = Vec::new();
-    let mut buf = [0u8; 1024];
-    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = stream.read(&mut buf)?;
-        if n == 0 || request.len() > 8192 {
-            break;
+    // Headers first: read until the blank line.
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_len = loop {
+        if let Some(end) = header_end(&buf) {
+            break end;
         }
-        request.extend_from_slice(&buf[..n]);
-    }
-
-    // The request line looks like "GET /metrics HTTP/1.1".
-    let line = String::from_utf8_lossy(&request);
-    let mut parts = line.split_whitespace();
-    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-
-    let (status, content_type, body) = match (method, path) {
-        ("GET", "/metrics") => ("200 OK", CONTENT_TYPE, metrics.render()),
-        ("GET", _) => ("404 Not Found", "text/plain", "try /metrics\n".to_string()),
-        _ => (
-            "405 Method Not Allowed",
-            "text/plain",
-            "only GET\n".to_string(),
-        ),
+        let n = stream.read(&mut chunk)?;
+        if n == 0 || buf.len() > 64 * 1024 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
     };
+
+    // "GET /path HTTP/1.1", then "Name: value" lines.
+    let head = String::from_utf8_lossy(&buf[..head_len]).into_owned();
+    let mut lines = head.lines();
+    let mut first = lines.next().unwrap_or("").split_whitespace();
+    let method = first.next().unwrap_or("").to_string();
+    let path = first.next().unwrap_or("").to_string();
+    let content_length: usize = lines
+        .filter_map(|l| l.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse().ok())
+        .unwrap_or(0);
+
+    let response = if content_length > MAX_BODY {
+        Response::text(413, "body too large\n")
+    } else {
+        // The body: whatever came with the headers, then the rest.
+        let mut body = buf[head_len..].to_vec();
+        while body.len() < content_length {
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_length);
+        handler(&Request { method, path, body })
+    };
+
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        response.status,
+        reason(response.status),
+        response.content_type,
+        response.body.len(),
+        response.body
     )?;
     stream.flush()
 }
 
-/// Fetches `path` from `addr` with a plain HTTP/1.1 GET and returns the
-/// status line and body. For tests and examples.
-pub fn get(addr: SocketAddr, path: &str) -> io::Result<(String, String)> {
+/// Sends a request and returns the status line and body. For tests,
+/// examples and small clients.
+pub fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> io::Result<(String, String)> {
     let mut stream = TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
     )?;
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
     let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
     let status = head.lines().next().unwrap_or("").to_string();
     Ok((status, body.to_string()))
+}
+
+pub fn get(addr: SocketAddr, path: &str) -> io::Result<(String, String)> {
+    request(addr, "GET", path, "")
+}
+
+pub fn post(addr: SocketAddr, path: &str, body: &str) -> io::Result<(String, String)> {
+    request(addr, "POST", path, body)
 }
