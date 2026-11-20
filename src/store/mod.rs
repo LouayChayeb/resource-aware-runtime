@@ -101,6 +101,7 @@ impl<'a> JobRecord<'a> {
             ExitKind::Signaled(_, name) => format!("signal {name}"),
             ExitKind::OutOfMemory => "oom".to_string(),
             ExitKind::TimedOut => "timeout".to_string(),
+            ExitKind::Cancelled => "cancelled".to_string(),
             ExitKind::FailedToStart(_) => "not started".to_string(),
         });
         // A process job's work runs in the child, not the worker thread.

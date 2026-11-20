@@ -11,8 +11,9 @@ use crate::isolation::process::{self, ProcessLimits};
 use crate::measure::metrics::{Gauges, Metrics};
 use crate::measure::resources::Meter;
 use crate::memory::arena;
+use std::collections::HashMap;
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How a pool is sized and what it is allowed to use.
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +92,9 @@ pub struct WorkerPool {
     workers: Vec<JoinHandle<()>>,
     next_id: JobId,
     reports: Receiver<JobReport>,
+    /// Cancel flag of each process job that hasn't been reported yet. The
+    /// job's worker watches its flag while the child runs.
+    cancels: HashMap<JobId, Arc<AtomicBool>>,
 }
 
 impl WorkerPool {
@@ -147,6 +151,7 @@ impl WorkerPool {
             workers,
             next_id: 0,
             reports: rx,
+            cancels: HashMap::new(),
         }
     }
 
@@ -171,7 +176,26 @@ impl WorkerPool {
     /// Lets a long-running program save results as it goes; `shutdown`
     /// returns whatever is left.
     pub fn take_finished(&mut self) -> Vec<JobReport> {
-        self.reports.try_iter().collect()
+        let finished: Vec<JobReport> = self.reports.try_iter().collect();
+        for report in &finished {
+            self.cancels.remove(&report.id);
+        }
+        finished
+    }
+
+    /// Cancels a process job: if it is still queued its child is never
+    /// started; if it is running the child is killed (`SIGKILL`, or the whole
+    /// cgroup). Either way the job's report says `ExitKind::Cancelled`.
+    /// Returns `false` if `id` is not a process job of this pool that is
+    /// still unreported (thread jobs can't be stopped from outside).
+    pub fn cancel(&mut self, id: JobId) -> bool {
+        match self.cancels.get(&id) {
+            Some(flag) => {
+                flag.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
     }
 
     /// A handle for reading this pool's metrics from any thread.
@@ -219,7 +243,7 @@ impl WorkerPool {
     /// Queue a job that runs `command` as a child process under `limits`.
     /// Blocks while the queue is full. The report's `process` field holds the
     /// exit status, CPU time, peak RSS and output; a non-zero exit, a signal
-    /// or a timeout makes the outcome `Failed`.
+    /// or a timeout makes the outcome `Failed`. `cancel` can stop it.
     pub fn submit_process(
         &mut self,
         name: impl Into<String>,
@@ -227,9 +251,13 @@ impl WorkerPool {
         command: Command,
         limits: ProcessLimits,
     ) -> Result<JobId, SubmitError> {
-        self.submit_with(name, requirements, move || {
-            process::record(process::run_process(command, limits));
-        })
+        let flag = Arc::new(AtomicBool::new(false));
+        let watched = Arc::clone(&flag);
+        let id = self.submit_with(name, requirements, move || {
+            process::record(process::run_process_cancellable(command, limits, &watched));
+        })?;
+        self.cancels.insert(id, flag);
+        Ok(id)
     }
 
     fn enqueue(

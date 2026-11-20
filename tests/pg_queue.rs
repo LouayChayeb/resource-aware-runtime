@@ -173,3 +173,48 @@ fn two_runners_share_one_queue() {
         [("done".to_string(), 30), ("failed".to_string(), 1)]
     );
 }
+
+#[test]
+fn cancelling_works_across_runners() {
+    use runtime::CancelOutcome;
+    let Some(s) = schema() else { return };
+    let runner = queue(&s, Duration::from_secs(30));
+    let api = queue(&s, Duration::from_secs(30)); // e.g. another raed
+    let queued = api.enqueue("queued", &sh("true")).unwrap();
+    let running = api.enqueue("running", &sh("sleep 30")).unwrap();
+    assert_eq!(api.cancel(queued).unwrap(), CancelOutcome::Cancelled);
+    let claimed: Vec<i64> = runner.claim(10).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(claimed, [running]);
+
+    assert_eq!(api.cancel(running).unwrap(), CancelOutcome::Requested);
+    assert!(
+        api.cancel_requested(&[running]).unwrap().is_empty(),
+        "only the owner is told"
+    );
+    assert_eq!(runner.cancel_requested(&[running]).unwrap(), [running]);
+    assert!(
+        runner
+            .complete(running, Some("cancelled, killed by the runtime"))
+            .unwrap()
+    );
+    assert_eq!(
+        api.cancel(running).unwrap(),
+        CancelOutcome::AlreadyFinished("cancelled".into())
+    );
+    assert_eq!(api.cancel(999).unwrap(), CancelOutcome::NotFound);
+    assert_eq!(api.counts().unwrap(), [("cancelled".to_string(), 2)]);
+}
+
+#[test]
+fn a_cancelled_job_whose_lease_expired_is_not_put_back() {
+    use runtime::CancelOutcome;
+    let Some(s) = schema() else { return };
+    let dying = queue(&s, Duration::from_millis(300));
+    let other = queue(&s, Duration::from_secs(30));
+    let id = dying.enqueue("job", &sh("true")).unwrap();
+    dying.claim(1).unwrap();
+    assert_eq!(other.cancel(id).unwrap(), CancelOutcome::Requested);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(other.recover().unwrap(), 1);
+    assert_eq!(other.state_of(id).unwrap().unwrap().0, "cancelled");
+}

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 
-use runtime::{DurableQueue, ProcessSpec, WorkerPool, run_queue};
+use runtime::{DurableQueue, JobQueue, ProcessSpec, WorkerPool, run_queue};
 
 fn temp_queue(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("rae-queue-{name}-{}.db", std::process::id()));
@@ -189,4 +189,149 @@ fn a_running_runner_recovers_jobs_of_a_runner_that_dies_later() {
         assert_eq!(stats.recovered, taken, "{stats:?}");
         assert_eq!(stats.succeeded, 2);
     });
+}
+
+#[test]
+fn a_cancelled_queued_job_never_runs() {
+    use runtime::CancelOutcome;
+    let q = DurableQueue::open(temp_queue("cancel-queued"), 3).unwrap();
+    let a = q.enqueue("a", &sh("true")).unwrap();
+    let b = q.enqueue("b", &sh("true")).unwrap();
+    assert_eq!(q.cancel(a).unwrap(), CancelOutcome::Cancelled);
+
+    let claimed: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(claimed, [b], "the cancelled job is never claimed");
+    q.complete(b, None).unwrap();
+
+    assert_eq!(
+        q.cancel(a).unwrap(),
+        CancelOutcome::AlreadyFinished("cancelled".into())
+    );
+    assert_eq!(
+        q.cancel(b).unwrap(),
+        CancelOutcome::AlreadyFinished("done".into())
+    );
+    assert_eq!(q.cancel(999).unwrap(), CancelOutcome::NotFound);
+    let a = &q.entries().unwrap()[0];
+    assert_eq!((a.state.as_str(), a.attempts), ("cancelled", 0));
+    assert_eq!(a.last_error.as_deref(), Some("cancelled before it ran"));
+}
+
+#[test]
+fn a_cancelled_running_job_ends_cancelled_and_is_not_retried() {
+    use runtime::CancelOutcome;
+    let q = DurableQueue::open(temp_queue("cancel-running"), 3).unwrap();
+    let id = q.enqueue("long", &sh("sleep 30")).unwrap();
+    q.claim(1).unwrap();
+    assert!(q.cancel_requested(&[id]).unwrap().is_empty());
+
+    assert_eq!(q.cancel(id).unwrap(), CancelOutcome::Requested);
+    assert_eq!(q.cancel_requested(&[id]).unwrap(), [id]);
+    assert!(q.cancel_requested(&[]).unwrap().is_empty());
+
+    // The runner killed it; the failed attempt is not retried.
+    assert!(
+        q.complete(id, Some("cancelled, killed by the runtime"))
+            .unwrap()
+    );
+    let e = &q.entries().unwrap()[0];
+    assert_eq!((e.state.as_str(), e.attempts), ("cancelled", 1));
+    assert!(q.claim(1).unwrap().is_empty());
+}
+
+#[test]
+fn a_cancelled_job_of_a_dead_runner_is_not_put_back() {
+    use runtime::CancelOutcome;
+    let q = DurableQueue::open(temp_queue("cancel-dead"), 3).unwrap();
+    let id = q.enqueue("orphan", &sh("true")).unwrap();
+    q.claim_for(1, dead_pid()).unwrap();
+    assert_eq!(q.cancel(id).unwrap(), CancelOutcome::Requested);
+    assert_eq!(q.recover().unwrap(), 1);
+    assert_eq!(q.entries().unwrap()[0].state, "cancelled");
+}
+
+#[test]
+fn the_runner_kills_a_job_cancelled_while_it_runs() {
+    use runtime::CancelOutcome;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let path = temp_queue("runner-cancel");
+    let q = DurableQueue::open(&path, 3).unwrap();
+    // `sleep` itself, not `sh -c`: a leftover child of sh would keep the
+    // output pipe open after the kill.
+    let long = q
+        .enqueue("long", &ProcessSpec::new("sleep").arg("30"))
+        .unwrap();
+    q.enqueue("short", &sh("true")).unwrap();
+    let stop = AtomicBool::new(false);
+    thread::scope(|s| {
+        let runner = s.spawn(|| {
+            let mut pool = WorkerPool::new(2);
+            let stats = runtime::store::runner::serve_queue(
+                &q,
+                &mut pool,
+                4,
+                &|| stop.load(Ordering::SeqCst),
+                false,
+                &mut |_| {},
+            )
+            .unwrap();
+            pool.shutdown();
+            stats
+        });
+        let other = DurableQueue::open(&path, 3).unwrap();
+        let state = |id| other.entry(id).unwrap().unwrap().state;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state(long) != "running" && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let asked = Instant::now();
+        assert_eq!(other.cancel(long).unwrap(), CancelOutcome::Requested);
+        while state(long) != "cancelled" && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let took = asked.elapsed();
+        // Stop the runner before asserting, so a failure can't hang the test.
+        stop.store(true, Ordering::SeqCst);
+        let stats = runner.join().unwrap();
+        assert_eq!(state(long), "cancelled", "{stats:?}");
+        assert!(took < Duration::from_secs(2), "kill took {took:?}");
+        assert_eq!((stats.cancelled, stats.succeeded), (1, 1), "{stats:?}");
+    });
+}
+
+/// A queue file created before cancellation existed (schema version 1) is
+/// upgraded on open and keeps its jobs.
+#[test]
+fn an_old_queue_file_is_upgraded_and_keeps_its_jobs() {
+    use runtime::CancelOutcome;
+    let path = temp_queue("upgrade");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE jobs (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL, program TEXT NOT NULL,
+                args TEXT NOT NULL, memory INTEGER, cpu_seconds INTEGER,
+                wall_timeout_ms INTEGER, cg_memory_max INTEGER, cg_cpu_percent INTEGER,
+                cg_max_pids INTEGER,
+                state TEXT NOT NULL DEFAULT 'queued'
+                      CHECK (state IN ('queued', 'running', 'done', 'failed')),
+                attempts INTEGER NOT NULL DEFAULT 0, runner_pid INTEGER, last_error TEXT);
+             CREATE INDEX jobs_by_state ON jobs(state, id);
+             PRAGMA user_version = 1;
+             INSERT INTO jobs (name, program, args, state, attempts)
+                 VALUES ('old done', 'true', '', 'done', 1),
+                        ('old queued', 'true', '', 'queued', 0);",
+        )
+        .unwrap();
+    }
+    let q = DurableQueue::open(&path, 3).unwrap();
+    let entries = q.entries().unwrap();
+    let kept: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.state.as_str()))
+        .collect();
+    assert_eq!(kept, [("old done", "done"), ("old queued", "queued")]);
+    assert_eq!(q.cancel(entries[1].id).unwrap(), CancelOutcome::Cancelled);
 }

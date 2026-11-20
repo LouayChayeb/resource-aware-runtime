@@ -162,5 +162,10 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Serialization with serde**: deriving JSON conversion, rejecting unknown fields. Where: `SubmitJob`, `JobView` in `src/service.rs`.
 - [ ] **HTTP request bodies**: `Content-Length` and reading exactly that many bytes. Where: `serve` in `src/measure/http.rs`.
 - [ ] **Graceful shutdown**: stop accepting, drain in-flight work, keep the rest for next start. Where: `Service::stop`/`wait`, `serve_queue`, test `stopping_lets_running_jobs_finish_and_keeps_queued_ones`.
+- [ ] **Cancellation as a request, not an order**: the API only flags a running job; the runner that owns it (maybe on another machine) notices and kills it. Where: `cancel` and `cancel_requested` in `src/store/queue.rs` and `src/store/pg_queue.rs`, the cancel check in `serve_queue`.
+- [ ] **Cooperative cancellation with a shared flag**: an `Arc<AtomicBool>` the waiting thread checks while the child runs. Where: `run_process_cancellable` in `src/isolation/process.rs`, `WorkerPool::cancel`.
+- [ ] **Races between cancel, claim and complete**: one `UPDATE` decides queued vs. running; a job that succeeds before the kill stays `done`; a cancelled job is never retried or recovered. Where: the `CASE` expressions in `complete`, `recover`, `cancel`; tests `a_cancelled_running_job_ends_cancelled_and_is_not_retried`, `a_cancelled_job_of_a_dead_runner_is_not_put_back`.
+- [ ] **Schema migrations that change a constraint**: PostgreSQL alters it in place; SQLite needs a table rebuild (create, copy, drop, rename). Where: migration 2 in both queue files, test `an_old_queue_file_is_upgraded_and_keeps_its_jobs`.
+- [ ] **HTTP 202 Accepted and 409 Conflict**: "accepted, will happen soon" vs. "too late, already finished". Where: `cancel` in `src/service.rs`.
 - [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`

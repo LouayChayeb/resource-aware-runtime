@@ -5,6 +5,8 @@
 //!                                     ^                               │
 //!                    GET /jobs ───────┘          history (SQLite) <───┘ every report
 //!                    GET /metrics ──────────────> pool metrics
+//!                    DELETE /jobs/{id} ─> cancel (queued: at once; running:
+//!                                         the runner kills it)
 //! ```
 //!
 //! Jobs are process jobs. They are stored before `POST /jobs` answers, so a
@@ -29,7 +31,7 @@ use crate::isolation::process::ProcessLimits;
 use crate::measure::http::{HttpServer, Request, Response, metrics_route};
 use crate::store::pg_queue::PgQueue;
 use crate::store::postgres::PgStore;
-use crate::store::queue::{DurableQueue, JobQueue, ProcessSpec, QueueEntry};
+use crate::store::queue::{CancelOutcome, DurableQueue, JobQueue, ProcessSpec, QueueEntry};
 use crate::store::runner::{RunnerStats, serve_queue};
 use crate::store::sqlite::SqliteStore;
 use crate::store::{HistoryStore, StoreResult};
@@ -235,6 +237,14 @@ fn route(
                 })
             }),
         },
+        // Allowed while stopping: cancelling is how you end a long job that
+        // holds up a graceful shutdown.
+        ("DELETE", _) if path.starts_with("/jobs/") => {
+            match path["/jobs/".len()..].parse::<i64>() {
+                Err(_) => Ok(Response::text(400, "job id must be a number\n")),
+                Ok(id) => cancel(id, queue),
+            }
+        }
         ("GET", _) => Ok(Response::not_found()),
         _ => Ok(Response::text(405, "method not allowed\n")),
     };
@@ -260,6 +270,26 @@ fn submit(body: &[u8], queue: &dyn JobQueue) -> StoreResult<Response> {
         id: i64,
     }
     Ok(Response::json(201, &Created { id }))
+}
+
+/// `DELETE /jobs/{id}`:
+/// - 200 and the job (state `cancelled`): it was queued and will never run.
+/// - 202 and the job (state `running`): its runner will kill it within a
+///   moment; `GET /jobs/{id}` shows `cancelled` once it has.
+/// - 409: it had already finished. 404: no such job.
+fn cancel(id: i64, queue: &dyn JobQueue) -> StoreResult<Response> {
+    let status = match queue.cancel(id)? {
+        CancelOutcome::Cancelled => 200,
+        CancelOutcome::Requested => 202,
+        CancelOutcome::AlreadyFinished(state) => {
+            return Ok(Response::text(409, format!("job {id} already {state}\n")));
+        }
+        CancelOutcome::NotFound => return Ok(Response::not_found()),
+    };
+    Ok(match queue.entry(id)? {
+        Some(e) => Response::json(status, &JobView::from(e)),
+        None => Response::not_found(),
+    })
 }
 
 /// Makes SIGINT (Ctrl+C) and SIGTERM set the returned flag instead of

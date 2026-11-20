@@ -9,6 +9,7 @@ use super::StoreResult;
 use super::queue::JobQueue;
 use crate::exec::job::{JobId, JobReport, Outcome, Requirements};
 use crate::exec::pool::WorkerPool;
+use crate::isolation::process::ExitKind;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RunnerStats {
@@ -20,11 +21,18 @@ pub struct RunnerStats {
     /// Results the queue refused because another runner had taken the job
     /// over in the meantime (fencing).
     pub rejected: usize,
+    /// Running jobs this runner killed because someone cancelled them.
+    pub cancelled: usize,
 }
+
+/// How often a runner with jobs in flight asks the queue whether any of them
+/// were cancelled. Shorter means a faster kill, longer means fewer queries.
+pub const CANCEL_CHECK_EVERY: Duration = Duration::from_millis(100);
 
 /// Runs queued jobs on `pool` until the queue has nothing left to claim and
 /// every started job has finished. Recovers orphaned jobs first, renews
-/// leases while jobs run, and keeps at most `in_flight` jobs claimed at once
+/// leases while jobs run, kills jobs that get cancelled, and keeps at most
+/// `in_flight` jobs claimed at once
 /// so other runners can take the rest.
 pub fn run_queue(
     queue: &dyn JobQueue,
@@ -57,6 +65,7 @@ pub fn serve_queue(
     // a long-running runner keeps looking for their abandoned jobs.
     let recover_every = queue.heartbeat_interval().unwrap_or(Duration::from_secs(1));
     let mut last_recover = Instant::now();
+    let mut last_cancel_check = Instant::now();
 
     loop {
         let stopping = stop();
@@ -85,6 +94,19 @@ pub fn serve_queue(
             last_heartbeat = Instant::now();
         }
 
+        // Kill jobs someone cancelled. Also while stopping: a cancel is how
+        // you end a long job that holds up a graceful shutdown.
+        if !running.is_empty() && last_cancel_check.elapsed() >= CANCEL_CHECK_EVERY {
+            let ids: Vec<i64> = running.values().copied().collect();
+            let cancelled = queue.cancel_requested(&ids)?;
+            for (&pool_id, queue_id) in &running {
+                if cancelled.contains(queue_id) {
+                    pool.cancel(pool_id);
+                }
+            }
+            last_cancel_check = Instant::now();
+        }
+
         let finished = pool.take_finished();
         for report in &finished {
             let Some(queue_id) = running.remove(&report.id) else {
@@ -94,8 +116,14 @@ pub fn serve_queue(
                 Outcome::Completed => None,
                 Outcome::Failed(e) | Outcome::Panicked(e) => Some(e.as_str()),
             };
+            let was_cancelled = report
+                .process
+                .as_ref()
+                .is_some_and(|p| p.exit == ExitKind::Cancelled);
             if !queue.complete(queue_id, error)? {
                 stats.rejected += 1;
+            } else if was_cancelled {
+                stats.cancelled += 1;
             } else if error.is_none() {
                 stats.succeeded += 1;
             } else {

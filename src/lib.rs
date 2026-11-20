@@ -22,7 +22,9 @@ pub use exec::pool::{MetricsHandle, PoolConfig, WorkerPool};
 pub use exec::scheduler::{Fifo, PriorityAging, PriorityAgingScan, Scheduler, SkipAhead};
 pub use exec::steal::{Mode, StealPool, StealStats};
 pub use isolation::cgroup::{CgroupLimits, CgroupStats};
-pub use isolation::process::{ExitKind, ProcessLimits, ProcessReport, run_process};
+pub use isolation::process::{
+    ExitKind, ProcessLimits, ProcessReport, run_process, run_process_cancellable,
+};
 pub use measure::http::MetricsServer;
 pub use measure::resources::Usage;
 pub use measure::stats::{Percentiles, Summary};
@@ -33,7 +35,7 @@ pub use memory::thread_cache::{SharedSizeClasses, ThreadCache};
 pub use memory::trace::Trace;
 pub use store::pg_queue::PgQueue;
 pub use store::postgres::PgStore;
-pub use store::queue::{DurableQueue, JobQueue, ProcessSpec};
+pub use store::queue::{CancelOutcome, DurableQueue, JobQueue, ProcessSpec};
 pub use store::runner::run_queue;
 pub use store::sqlite::SqliteStore;
 pub use store::{HistoryStore, RunId};

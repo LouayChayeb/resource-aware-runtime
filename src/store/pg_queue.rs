@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use postgres::{Client, NoTls};
 
 use super::StoreResult;
-use super::queue::{ClaimedJob, JobQueue, ProcessSpec, QueueEntry};
+use super::queue::{CancelOutcome, ClaimedJob, JobQueue, ProcessSpec, QueueEntry};
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
 
@@ -53,6 +53,12 @@ const MIGRATIONS: &[&str] = &[
         last_error      TEXT
     );
     CREATE INDEX queue_jobs_by_state ON queue_jobs(state, id);",
+    // 2: cancellation
+    "ALTER TABLE queue_jobs
+         DROP CONSTRAINT queue_jobs_state_check,
+         ADD CONSTRAINT queue_jobs_state_check
+             CHECK (state IN ('queued', 'running', 'done', 'failed', 'cancelled')),
+         ADD COLUMN cancel_requested BOOLEAN NOT NULL DEFAULT false;",
 ];
 
 pub struct PgQueue {
@@ -202,6 +208,7 @@ impl JobQueue for PgQueue {
             "UPDATE queue_jobs
                 SET runner = NULL, lease_until = NULL, last_error = $3,
                     state = CASE WHEN $3::TEXT IS NULL THEN 'done'
+                                 WHEN cancel_requested THEN 'cancelled'
                                  WHEN attempts >= $4 THEN 'failed'
                                  ELSE 'queued' END
               WHERE id = $1 AND state = 'running' AND runner = $2",
@@ -216,7 +223,9 @@ impl JobQueue for PgQueue {
             "UPDATE queue_jobs
                 SET last_error = 'lease of ' || runner || ' expired',
                     runner = NULL, lease_until = NULL,
-                    state = CASE WHEN attempts >= $1 THEN 'failed' ELSE 'queued' END
+                    state = CASE WHEN cancel_requested THEN 'cancelled'
+                                 WHEN attempts >= $1 THEN 'failed'
+                                 ELSE 'queued' END
               WHERE state = 'running' AND lease_until < now()",
             &[&(self.max_attempts as i32)],
         )?;
@@ -254,6 +263,36 @@ impl JobQueue for PgQueue {
             &[&id],
         )?;
         Ok(row.as_ref().map(entry_from_row))
+    }
+
+    /// One `UPDATE`: the row lock it takes means a runner claiming at the same
+    /// moment sees either the queued job (and skips it once cancelled) or the
+    /// running one (flagged for it).
+    fn cancel(&self, id: i64) -> StoreResult<CancelOutcome> {
+        let row = self.client.lock().unwrap().query_opt(
+            // In SET, `state` is the value before this update.
+            "UPDATE queue_jobs SET
+                last_error = CASE WHEN state = 'queued' THEN 'cancelled before it ran'
+                                  ELSE last_error END,
+                state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
+                cancel_requested = true
+              WHERE id = $1 AND state IN ('queued', 'running')
+              RETURNING state",
+            &[&id],
+        )?;
+        CancelOutcome::from_update(row.map(|r| r.get(0)), || self.entry(id))
+    }
+
+    fn cancel_requested(&self, ids: &[i64]) -> StoreResult<Vec<i64>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = self.client.lock().unwrap().query(
+            "SELECT id FROM queue_jobs
+              WHERE id = ANY($1) AND runner = $2 AND state = 'running' AND cancel_requested",
+            &[&ids, &self.runner],
+        )?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
     }
 
     fn counts(&self) -> StoreResult<Vec<(String, u64)>> {

@@ -39,7 +39,8 @@ src/
     sqlite.rs        SQLite: a file, no server
     postgres.rs      PostgreSQL: a server, many concurrent writers
     pg_pool.rs       PostgreSQL connection pool (used by the PostgreSQL store)
-    queue.rs         JobQueue trait; durable queue in SQLite: claims, retries, crash recovery
+    queue.rs         JobQueue trait; durable queue in SQLite: claims, retries, crash recovery,
+                     cancellation
     pg_queue.rs      durable queue in PostgreSQL: SKIP LOCKED, leases, fencing
     runner.rs        feeds any JobQueue into the worker pool, renewing leases
   sync/            concurrency building blocks
@@ -66,10 +67,13 @@ curl -X POST localhost:7878/jobs -d '{"name":"hello","program":"echo","args":["h
 curl -X POST localhost:7878/jobs -d '{"name":"capped","program":"sh","args":["-c","sleep 5"],"limits":{"timeout_ms":1000}}'
 curl localhost:7878/jobs                # every job with its state and attempts
 curl localhost:7878/jobs/1
+curl -X DELETE localhost:7878/jobs/2   # cancel: 200 if it was queued, 202 if running (killed
+                                        #  within ~0.1 s), 409 if already finished
 curl localhost:7878/metrics             # Prometheus metrics
 ```
 
 Ctrl+C (or SIGTERM) stops it gracefully: running jobs finish, queued jobs stay for the next start.
+A job that holds up the shutdown can still be cancelled with `DELETE`.
 
 Several instances can share one queue through PostgreSQL; if one dies, the others take over its
 jobs once its leases expire:

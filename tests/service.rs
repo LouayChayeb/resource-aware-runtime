@@ -204,3 +204,73 @@ fn two_services_share_one_postgres_queue() {
     assert_eq!(runs.iter().map(|r| r.2).sum::<u64>(), 20);
     history.drop_schema().unwrap();
 }
+
+#[test]
+fn jobs_can_be_cancelled_over_http_even_while_stopping() {
+    use runtime::measure::http::request;
+    let cfg = ServiceConfig {
+        workers: 1,
+        ..config("cancel")
+    };
+    let service = Service::start(cfg).unwrap();
+    let addr = service.addr();
+    let long = r#"{"name":"long","program":"sleep","args":["30"]}"#;
+    let id = |body: &str| {
+        serde_json::from_str::<serde_json::Value>(body).unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    // One worker, and the runner claims up to 2 jobs (workers * 2): the
+    // first runs, the second is claimed but waits in the pool's own queue
+    // (the database says "running" for both), the third stays queued.
+    let running = id(&post(addr, "/jobs", long).unwrap().1);
+    let waiting = id(&post(addr, "/jobs", long).unwrap().1);
+    let queued = id(&post(addr, "/jobs", long).unwrap().1);
+    let delete = |id: i64| request(addr, "DELETE", &format!("/jobs/{id}"), "").unwrap();
+    let state = |id: i64| {
+        let (_, body) = get(addr, &format!("/jobs/{id}")).unwrap();
+        serde_json::from_str::<JobView>(&body).unwrap().state
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state(running) != "running" || state(waiting) != "running" {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(state(queued), "queued");
+
+    // Queued: cancelled at once.
+    let (status, body) = delete(queued);
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        serde_json::from_str::<JobView>(&body).unwrap().state,
+        "cancelled"
+    );
+
+    // Without the cancels, this stop would wait 60 s for the two claimed jobs.
+    service.stop();
+    for claimed in [running, waiting] {
+        let (status, body) = delete(claimed);
+        assert_eq!(status, "HTTP/1.1 202 Accepted");
+        assert_eq!(
+            serde_json::from_str::<JobView>(&body).unwrap().state,
+            "running"
+        );
+    }
+    while state(running) != "cancelled" || state(waiting) != "cancelled" {
+        assert!(Instant::now() < deadline, "never killed");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(delete(running).0, "HTTP/1.1 409 Conflict");
+    assert_eq!(delete(999).0, "HTTP/1.1 404 Not Found");
+    assert_eq!(
+        request(addr, "DELETE", "/jobs/abc", "").unwrap().0,
+        "HTTP/1.1 400 Bad Request"
+    );
+
+    let stopped = Instant::now();
+    let stats = service.wait().unwrap();
+    assert!(stopped.elapsed() < Duration::from_secs(5));
+    assert_eq!((stats.cancelled, stats.succeeded), (2, 0), "{stats:?}");
+}

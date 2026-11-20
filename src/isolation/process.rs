@@ -10,6 +10,8 @@
 //! - CPU time: `RLIMIT_CPU`. The kernel sends `SIGXCPU` when it is used up,
 //!   and `SIGKILL` one second later if the program keeps going.
 //! - wall time: the runtime itself kills the child with `SIGKILL`.
+//! - cancellation: the same kill, when someone asks for it
+//!   (`run_process_cancellable`).
 //! - cgroup limits (see `cgroup.rs`): real RAM, CPU share and process count,
 //!   for the child and everything it starts.
 //!
@@ -19,6 +21,7 @@ use std::cell::RefCell;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,6 +52,9 @@ pub enum ExitKind {
     OutOfMemory,
     /// Ran past `wall_timeout`; the runtime killed it.
     TimedOut,
+    /// Someone asked to cancel the job; the runtime killed it (or never
+    /// started it).
+    Cancelled,
     /// Could not be started, e.g. the program doesn't exist.
     FailedToStart(String),
 }
@@ -81,13 +87,18 @@ impl ProcessReport {
             ExitKind::Signaled(n, name) => format!("killed by signal {n} ({name})"),
             ExitKind::OutOfMemory => "killed by the OOM killer (cgroup memory limit)".to_string(),
             ExitKind::TimedOut => "timed out, killed by the runtime".to_string(),
+            ExitKind::Cancelled => "cancelled, killed by the runtime".to_string(),
             ExitKind::FailedToStart(e) => format!("failed to start: {e}"),
         }
     }
 
     fn failed_to_start(reason: String, start: Instant) -> Self {
+        Self::not_run(ExitKind::FailedToStart(reason), start)
+    }
+
+    fn not_run(exit: ExitKind, start: Instant) -> Self {
         ProcessReport {
-            exit: ExitKind::FailedToStart(reason),
+            exit,
             wall: start.elapsed(),
             user_cpu: Duration::ZERO,
             system_cpu: Duration::ZERO,
@@ -137,8 +148,24 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<String
 
 /// Runs `command` under `limits` and waits for it. Never panics because of
 /// the child: every way it can end is in the report.
-pub fn run_process(mut command: Command, limits: ProcessLimits) -> ProcessReport {
+pub fn run_process(command: Command, limits: ProcessLimits) -> ProcessReport {
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    run_process_cancellable(command, limits, &NEVER)
+}
+
+/// Like `run_process`, but also kills the child as soon as `cancel` becomes
+/// true (checked every few milliseconds while it runs). If `cancel` is
+/// already true, the child is never started. Either way the exit is
+/// `ExitKind::Cancelled`.
+pub fn run_process_cancellable(
+    mut command: Command,
+    limits: ProcessLimits,
+    cancel: &AtomicBool,
+) -> ProcessReport {
     let start = Instant::now();
+    if cancel.load(Ordering::SeqCst) {
+        return ProcessReport::not_run(ExitKind::Cancelled, start);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -197,15 +224,20 @@ pub fn run_process(mut command: Command, limits: ProcessLimits) -> ProcessReport
     let mut status = 0;
     // SAFETY: rusage is plain data; zeroed is a valid value.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    let mut timed_out = false;
+    // Why the runtime killed the child, if it did.
+    let mut killed: Option<ExitKind> = None;
     loop {
         // SAFETY: `pid` is our own child; status and usage are valid out-pointers.
         let done = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
         if done == pid {
             break;
         }
-        if limits.wall_timeout.is_some_and(|t| start.elapsed() >= t) {
-            timed_out = true;
+        if cancel.load(Ordering::SeqCst) {
+            killed = Some(ExitKind::Cancelled);
+        } else if limits.wall_timeout.is_some_and(|t| start.elapsed() >= t) {
+            killed = Some(ExitKind::TimedOut);
+        }
+        if killed.is_some() {
             match &job_cgroup {
                 // Kills the child and everything it started.
                 Some(job) => job.kill_all(),
@@ -231,8 +263,8 @@ pub fn run_process(mut command: Command, limits: ProcessLimits) -> ProcessReport
         stats
     });
 
-    let exit = if timed_out {
-        ExitKind::TimedOut
+    let exit = if let Some(kind) = killed {
+        kind
     } else if libc::WIFEXITED(status) {
         ExitKind::Exited(libc::WEXITSTATUS(status))
     } else {

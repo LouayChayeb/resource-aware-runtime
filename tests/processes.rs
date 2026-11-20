@@ -113,3 +113,72 @@ fn process_jobs_run_through_the_pool() {
     );
     assert!(reports[2].process.is_none());
 }
+
+#[test]
+fn cancelling_kills_a_running_process() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel = AtomicBool::new(false);
+    let r = std::thread::scope(|s| {
+        let job = s.spawn(|| {
+            runtime::run_process_cancellable(
+                hog(&["--sleep-ms", "10000"]),
+                ProcessLimits::default(),
+                &cancel,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.store(true, Ordering::SeqCst);
+        job.join().unwrap()
+    });
+    assert_eq!(r.exit, ExitKind::Cancelled);
+    assert!(r.wall < Duration::from_secs(2), "{:?}", r.wall);
+}
+
+#[test]
+fn a_process_cancelled_before_it_starts_never_runs() {
+    use std::sync::atomic::AtomicBool;
+    let marker = std::env::temp_dir().join(format!("rae-never-{}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    let r = runtime::run_process_cancellable(
+        sh(&format!("touch {}", marker.display())),
+        ProcessLimits::default(),
+        &AtomicBool::new(true),
+    );
+    assert_eq!(r.exit, ExitKind::Cancelled);
+    assert!(!marker.exists(), "the program ran anyway");
+}
+
+#[test]
+fn the_pool_cancels_running_and_queued_process_jobs() {
+    let mut pool = WorkerPool::new(1);
+    let req = Requirements::default;
+    let running = pool
+        .submit_process(
+            "long",
+            req(),
+            hog(&["--sleep-ms", "10000"]),
+            ProcessLimits::default(),
+        )
+        .unwrap();
+    let queued = pool
+        .submit_process("waiting", req(), sh("true"), ProcessLimits::default())
+        .unwrap();
+    let thread_job = pool.submit("thread job", || {});
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(pool.cancel(running));
+    assert!(pool.cancel(queued));
+    assert!(!pool.cancel(thread_job), "thread jobs can not be cancelled");
+    assert!(!pool.cancel(12345), "no such job");
+
+    let reports = pool.shutdown();
+    for id in [running, queued] {
+        let r = reports.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(r.process.as_ref().unwrap().exit, ExitKind::Cancelled);
+        assert!(matches!(r.outcome, Outcome::Failed(_)));
+    }
+    assert!(
+        reports[0].ran < Duration::from_secs(2),
+        "{:?}",
+        reports[0].ran
+    );
+}

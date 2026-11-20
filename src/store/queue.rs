@@ -10,6 +10,10 @@
 //!               └──────────────────┤                                    │
 //!                 recover()        │ (runner died)          retry ──────┘
 //!                                  └─complete(failed), attempts = max ──> failed
+//!
+//! cancel: queued ──> cancelled (at once; it never runs)
+//!         running ── sets cancel_requested; the runner sees it, kills the
+//!                    process, and complete(failed) ──> cancelled (no retry)
 //! ```
 //!
 //! - `claim` moves jobs from `queued` to `running` inside one transaction
@@ -97,6 +101,42 @@ pub trait JobQueue: Send + Sync {
     fn entries(&self) -> StoreResult<Vec<QueueEntry>>;
     /// One job, if it exists.
     fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>>;
+    /// Cancels a job: a queued one at once, a running one by asking its
+    /// runner (which may be on another machine) to kill it.
+    fn cancel(&self, id: i64) -> StoreResult<CancelOutcome>;
+    /// Which of `ids` (jobs this runner is running) someone asked to cancel.
+    fn cancel_requested(&self, ids: &[i64]) -> StoreResult<Vec<i64>>;
+}
+
+/// What `JobQueue::cancel` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// It was still queued; now it is `cancelled` and will never run.
+    Cancelled,
+    /// It is running; its runner will kill it and mark it `cancelled`.
+    Requested,
+    /// It had already ended in this state (done, failed, cancelled).
+    AlreadyFinished(String),
+    NotFound,
+}
+
+impl CancelOutcome {
+    /// Turns the state a cancel `UPDATE` returned (`None`: no row changed)
+    /// into an outcome, looking the job up to tell the two "no change" cases
+    /// apart.
+    pub(crate) fn from_update(
+        after: Option<String>,
+        lookup: impl FnOnce() -> StoreResult<Option<QueueEntry>>,
+    ) -> StoreResult<Self> {
+        Ok(match after.as_deref() {
+            Some("cancelled") => CancelOutcome::Cancelled,
+            Some(_) => CancelOutcome::Requested,
+            None => match lookup()? {
+                Some(e) => CancelOutcome::AlreadyFinished(e.state),
+                None => CancelOutcome::NotFound,
+            },
+        })
+    }
 }
 
 /// A job handed out by `claim`.
@@ -138,6 +178,36 @@ const MIGRATIONS: &[&str] = &[
         runner_pid      INTEGER,
         last_error      TEXT
     );
+    CREATE INDEX jobs_by_state ON jobs(state, id);",
+    // 2: cancellation. SQLite can't change a CHECK constraint in place, so
+    // the table is rebuilt with the new state allowed, and the rows copied.
+    "CREATE TABLE jobs_new (
+        id               INTEGER PRIMARY KEY,
+        name             TEXT    NOT NULL,
+        program          TEXT    NOT NULL,
+        args             TEXT    NOT NULL,
+        memory           INTEGER,
+        cpu_seconds      INTEGER,
+        wall_timeout_ms  INTEGER,
+        cg_memory_max    INTEGER,
+        cg_cpu_percent   INTEGER,
+        cg_max_pids      INTEGER,
+        state            TEXT    NOT NULL DEFAULT 'queued'
+                         CHECK (state IN ('queued', 'running', 'done', 'failed', 'cancelled')),
+        attempts         INTEGER NOT NULL DEFAULT 0,
+        runner_pid       INTEGER,
+        last_error       TEXT,
+        cancel_requested INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO jobs_new (id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
+                          cg_memory_max, cg_cpu_percent, cg_max_pids, state, attempts,
+                          runner_pid, last_error)
+        SELECT id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
+               cg_memory_max, cg_cpu_percent, cg_max_pids, state, attempts,
+               runner_pid, last_error
+        FROM jobs;
+    DROP TABLE jobs;
+    ALTER TABLE jobs_new RENAME TO jobs;
     CREATE INDEX jobs_by_state ON jobs(state, id);",
 ];
 
@@ -272,6 +342,8 @@ impl DurableQueue {
     /// Records how a claimed job ended. A failure is retried (back to
     /// `queued`) until `max_attempts` attempts were made, then `failed`.
     ///
+    /// A failed job that someone asked to cancel ends as `cancelled` instead.
+    ///
     /// Only counts if this process still holds the job: returns `false` if
     /// the job was recovered and handed to someone else meanwhile (fencing).
     pub fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<bool> {
@@ -285,7 +357,9 @@ impl DurableQueue {
             )?,
             Some(e) => conn.execute(
                 "UPDATE jobs SET runner_pid = NULL, last_error = ?3,
-                    state = CASE WHEN attempts >= ?4 THEN 'failed' ELSE 'queued' END
+                    state = CASE WHEN cancel_requested THEN 'cancelled'
+                                 WHEN attempts >= ?4 THEN 'failed'
+                                 ELSE 'queued' END
                  WHERE id = ?1 AND state = 'running' AND runner_pid = ?2",
                 params![id, me, e, self.max_attempts],
             )?,
@@ -311,13 +385,54 @@ impl DurableQueue {
             tx.execute(
                 "UPDATE jobs SET runner_pid = NULL,
                     last_error = 'runner ' || ?2 || ' died while running it',
-                    state = CASE WHEN attempts >= ?3 THEN 'failed' ELSE 'queued' END
+                    state = CASE WHEN cancel_requested THEN 'cancelled'
+                                 WHEN attempts >= ?3 THEN 'failed'
+                                 ELSE 'queued' END
                  WHERE id = ?1",
                 params![id, pid, self.max_attempts],
             )?;
         }
         tx.commit()?;
         Ok(orphans.len())
+    }
+
+    /// See `JobQueue::cancel`. One `UPDATE`, so it can't race with a claim:
+    /// the job is either still queued (cancelled now) or already running
+    /// (flagged for its runner).
+    pub fn cancel(&self, id: i64) -> StoreResult<CancelOutcome> {
+        let after: Option<String> = {
+            let conn = self.conn.lock().unwrap();
+            // In SET, `state` is the value before this update.
+            let row = conn.query_row(
+                "UPDATE jobs SET
+                    last_error = CASE WHEN state = 'queued' THEN 'cancelled before it ran'
+                                      ELSE last_error END,
+                    state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
+                    cancel_requested = 1
+                 WHERE id = ?1 AND state IN ('queued', 'running')
+                 RETURNING state",
+                [id],
+                |r| r.get(0),
+            );
+            match row {
+                Ok(state) => Some(state),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        CancelOutcome::from_update(after, || JobQueue::entry(self, id))
+    }
+
+    /// See `JobQueue::cancel_requested`.
+    pub fn cancel_requested(&self, ids: &[i64]) -> StoreResult<Vec<i64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM jobs
+             WHERE state = 'running' AND cancel_requested AND runner_pid = ?1",
+        )?;
+        let flagged = stmt.query_map([std::process::id() as i64], |r| r.get::<_, i64>(0))?;
+        let flagged: Vec<i64> = flagged.collect::<Result<_, _>>()?;
+        Ok(flagged.into_iter().filter(|id| ids.contains(id)).collect())
     }
 
     /// Number of jobs per state, sorted by state.
@@ -368,6 +483,12 @@ impl JobQueue for DurableQueue {
     }
     fn entries(&self) -> StoreResult<Vec<QueueEntry>> {
         DurableQueue::entries(self)
+    }
+    fn cancel(&self, id: i64) -> StoreResult<CancelOutcome> {
+        DurableQueue::cancel(self, id)
+    }
+    fn cancel_requested(&self, ids: &[i64]) -> StoreResult<Vec<i64>> {
+        DurableQueue::cancel_requested(self, ids)
     }
     fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>> {
         let conn = self.conn.lock().unwrap();
