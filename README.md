@@ -47,6 +47,7 @@ src/
     mod.rs           CachePadded: one value per cache line
     ring.rs          RingQueue: lock-free bounded multi-producer, multi-consumer queue
   service.rs       raed: HTTP job API + durable queue + pool + history, graceful shutdown
+  ui.html          raed's web page (served at /, compiled in with include_str!)
   bin/raed.rs      the runtime daemon
   bin/hog.rs       misbehaving program used by tests and examples
 examples/          demos of one feature each
@@ -62,15 +63,23 @@ docs/LEARN.md      the concepts, with where each one lives in the code
 ## Run the service
 
 ```bash
-cargo run --release --bin raed          # API on http://127.0.0.1:7878, data in ./raed-data
-curl -X POST localhost:7878/jobs -d '{"name":"hello","program":"echo","args":["hi"]}'
-curl -X POST localhost:7878/jobs -d '{"name":"capped","program":"sh","args":["-c","sleep 5"],"limits":{"timeout_ms":1000}}'
+cargo run --release --bin raed          # web page and API on http://127.0.0.1:7878, data in ./raed-data
+curl --json '{"name":"hello","program":"echo","args":["hi"]}' localhost:7878/jobs
+curl --json '{"name":"capped","program":"sh","args":["-c","sleep 5"],"limits":{"timeout_ms":1000}}' localhost:7878/jobs
 curl localhost:7878/jobs                # every job with its state and attempts
 curl localhost:7878/jobs/1
 curl -X DELETE localhost:7878/jobs/2   # cancel: 200 if it was queued, 202 if running (killed
                                         #  within ~0.1 s), 409 if already finished
 curl localhost:7878/metrics             # Prometheus metrics
 ```
+
+The web page at http://127.0.0.1:7878 does the same with buttons: submit (with example jobs),
+watch states live, filter, cancel. It is one file, `src/ui.html`, compiled into `raed`; no
+build step, no JavaScript libraries, and it only uses the JSON API above.
+
+`POST /jobs` only accepts `Content-Type: application/json` (curl's `--json` sets it). Browsers let
+any web site send text or form POSTs to `127.0.0.1` without asking; a JSON POST from another site
+needs `raed`'s permission first (a CORS preflight), which it never gives.
 
 Ctrl+C (or SIGTERM) stops it gracefully: running jobs finish, queued jobs stay for the next start.
 A job that holds up the shutdown can still be cancelled with `DELETE`.

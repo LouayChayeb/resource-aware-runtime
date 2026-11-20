@@ -7,12 +7,16 @@
 //!                                            PostgreSQL instead: several raed processes
 //!                                            can share one queue
 //!
-//! Then, from another terminal:
+//! Then open http://127.0.0.1:7878 in a browser, or from another terminal:
 //!
-//!   curl -X POST localhost:7878/jobs -d '{"name":"hello","program":"echo","args":["hi"]}'
+//!   curl --json '{"name":"hello","program":"echo","args":["hi"]}' localhost:7878/jobs
 //!   curl localhost:7878/jobs
 //!   curl localhost:7878/jobs/1
+//!   curl -X DELETE localhost:7878/jobs/1
 //!   curl localhost:7878/metrics
+//!
+//! `POST /jobs` only accepts `Content-Type: application/json` (`--json`
+//! sets it), so other web sites can't submit jobs through your browser.
 //!
 //! Ctrl+C stops it gracefully: running jobs finish first.
 
@@ -65,7 +69,7 @@ fn main() {
         }
     };
     println!(
-        "raed listening on http://{} with {} workers, data: {where_}",
+        "raed listening on http://{} (open it in a browser) with {} workers, data: {where_}",
         service.addr(),
         config.workers
     );

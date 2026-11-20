@@ -64,6 +64,10 @@ pub struct ServiceConfig {
     pub max_attempts: u32,
 }
 
+/// The web page served at `GET /`: one file, no build step, compiled into
+/// the binary. It only uses the JSON API below.
+const UI: &str = include_str!("ui.html");
+
 /// Body of `POST /jobs`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -219,12 +223,21 @@ fn route(
     let stopping = stop.load(Ordering::SeqCst);
     let path = req.path.as_str();
     let result: StoreResult<Response> = match (req.method.as_str(), path) {
+        ("GET", "/") => Ok(Response::html(200, UI)),
         ("GET", "/metrics") => Ok(metrics_route(req, metrics)),
         ("GET", "/health") if stopping => Ok(Response::text(503, "stopping\n")),
         ("GET", "/health") => Ok(Response::text(200, "ok\n")),
         ("POST", "/jobs") if stopping => {
             Ok(Response::text(503, "shutting down, not accepting jobs\n"))
         }
+        // A browser lets any web page send a "simple" POST (text/plain,
+        // form data) to 127.0.0.1 without asking. Demanding JSON makes the
+        // browser ask first (a CORS preflight), which raed never grants, so
+        // other sites can't submit jobs through your browser.
+        ("POST", "/jobs") if !req.is_json() => Ok(Response::text(
+            415,
+            "send the job as JSON (Content-Type: application/json)\n",
+        )),
         ("POST", "/jobs") => submit(&req.body, queue),
         ("GET", "/jobs") => queue
             .entries()

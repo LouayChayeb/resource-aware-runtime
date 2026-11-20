@@ -167,5 +167,10 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Races between cancel, claim and complete**: one `UPDATE` decides queued vs. running; a job that succeeds before the kill stays `done`; a cancelled job is never retried or recovered. Where: the `CASE` expressions in `complete`, `recover`, `cancel`; tests `a_cancelled_running_job_ends_cancelled_and_is_not_retried`, `a_cancelled_job_of_a_dead_runner_is_not_put_back`.
 - [ ] **Schema migrations that change a constraint**: PostgreSQL alters it in place; SQLite needs a table rebuild (create, copy, drop, rename). Where: migration 2 in both queue files, test `an_old_queue_file_is_upgraded_and_keeps_its_jobs`.
 - [ ] **HTTP 202 Accepted and 409 Conflict**: "accepted, will happen soon" vs. "too late, already finished". Where: `cancel` in `src/service.rs`.
+- [ ] **A web front end with no framework**: `fetch`, building DOM nodes, polling, and why the page is compiled into the binary (`include_str!`). Where: `src/ui.html`, `GET /` in `src/service.rs`.
+- [ ] **Never inserting data as HTML (XSS)**: job names become text nodes, so `<img onerror=...>` shows as text instead of running. Where: `el()` in `src/ui.html`.
+- [ ] **Cross-site requests to localhost (CSRF) and CORS preflights**: why any web site could submit jobs to `127.0.0.1` with a text/plain POST, and why requiring JSON stops it. Where: the 415 rule in `route`, `Request::is_json`, test `the_web_page_is_served_and_other_sites_cannot_submit_jobs`.
+- [ ] **Polling vs. pushing updates** (polling, Server-Sent Events, WebSockets), and pausing when the tab is hidden. Where: `refresh` and `setInterval` in `src/ui.html`.
+- [ ] **CSS grid `1fr` vs. `minmax(0, 1fr)`**: why a wide table pushed the page wider than a phone screen. Where: `main` in `src/ui.html`.
 - [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`

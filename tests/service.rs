@@ -274,3 +274,48 @@ fn jobs_can_be_cancelled_over_http_even_while_stopping() {
     assert!(stopped.elapsed() < Duration::from_secs(5));
     assert_eq!((stats.cancelled, stats.succeeded), (2, 0), "{stats:?}");
 }
+
+#[test]
+fn the_web_page_is_served_and_other_sites_cannot_submit_jobs() {
+    use runtime::measure::http::request;
+    let service = Service::start(config("ui")).unwrap();
+    let addr = service.addr();
+
+    let (status, page) = get(addr, "/").unwrap();
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(page.contains("<title>raed</title>"));
+    // The page only talks to the JSON API.
+    assert!(page.contains("fetch(\"/jobs\""));
+
+    // A web page on another site can make the browser send these without
+    // asking first ("simple" requests). They must not create jobs.
+    let job = r#"{"name":"from another site","program":"true"}"#;
+    for content_type in [
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data",
+    ] {
+        let raw = format!(
+            "POST /jobs HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{job}",
+            job.len()
+        );
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        std::io::Write::write_all(&mut stream, raw.as_bytes()).unwrap();
+        let mut answer = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut answer).unwrap();
+        assert!(
+            answer.starts_with("HTTP/1.1 415 Unsupported Media Type"),
+            "{content_type}: {answer}"
+        );
+    }
+    assert!(jobs(&service).is_empty(), "no job was created");
+
+    // JSON, with or without a charset, is accepted.
+    assert_eq!(
+        request(addr, "POST", "/jobs", job).unwrap().0,
+        "HTTP/1.1 201 Created"
+    );
+    service.stop();
+    service.wait().unwrap();
+}

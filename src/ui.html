@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>raed</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1b1f24; --muted: #667080;
+    --line: #e2e5ea; --accent: #2f6fdf; --accent-text: #ffffff;
+    --queued: #8a6d00; --queued-bg: #fff4cc;
+    --running: #1d5fd1; --running-bg: #e3edff;
+    --done: #1d7a3e; --done-bg: #ddf4e5;
+    --failed: #b42318; --failed-bg: #fde4e1;
+    --cancelled: #5b6270; --cancelled-bg: #eceef1;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --panel: #171b21; --text: #e6e9ee; --muted: #8b95a5;
+      --line: #262c35; --accent: #5b8ff0; --accent-text: #0f1216;
+      --queued: #f0c94a; --queued-bg: #3a3112;
+      --running: #8db4ff; --running-bg: #1a2a47;
+      --done: #6fd496; --done-bg: #15321f;
+      --failed: #ff8f84; --failed-bg: #3d1a17;
+      --cancelled: #a8b0bd; --cancelled-bg: #262b33;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  header h1 { margin: 0; font-size: 17px; letter-spacing: .2px; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  .health { margin-left: auto; display: flex; align-items: center; gap: 6px; font-size: 13px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--done); } .dot.stopping { background: var(--queued); }
+  .dot.down { background: var(--failed); }
+  main {
+    /* minmax(0, 1fr), not 1fr: a plain 1fr column can't get narrower than
+       the table inside it, and would push the page wider than the screen. */
+    display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 16px;
+    padding: 16px 20px; max-width: 1280px; margin: 0 auto;
+  }
+  @media (max-width: 860px) { main { grid-template-columns: minmax(0, 1fr); padding: 12px 16px; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .panel h2 { margin: 0 0 12px; font-size: 14px; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 16px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .stat b { display: block; font-size: 20px; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); font-size: 12px; }
+  @media (max-width: 520px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  input {
+    width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px;
+    background: var(--bg); color: var(--text); font: inherit;
+  }
+  input.mono { font-family: var(--mono); font-size: 13px; }
+  input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .row3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  details { margin-top: 10px; } summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+  button {
+    font: inherit; border-radius: 7px; border: 1px solid var(--line); cursor: pointer;
+    padding: 6px 12px; background: var(--panel); color: var(--text);
+  }
+  button:hover { border-color: var(--muted); }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); width: 100%; margin-top: 14px; padding: 8px; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  .examples { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+  .examples button { font-size: 12px; padding: 3px 8px; }
+  .msg { min-height: 18px; margin-top: 8px; font-size: 12px; }
+  .msg.err { color: var(--failed); } .msg.ok { color: var(--done); }
+  .toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .chip { font-size: 12px; padding: 3px 10px; border-radius: 999px; }
+  .chip.on { background: var(--text); color: var(--panel); border-color: var(--text); }
+  .toolbar .count { color: var(--muted); font-size: 12px; margin-left: auto; }
+  .tablewrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  td.id { font-variant-numeric: tabular-nums; color: var(--muted); width: 1%; white-space: nowrap; }
+  td.err { color: var(--muted); font-size: 12px; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  td.act { width: 1%; white-space: nowrap; }
+  td.act button { font-size: 12px; padding: 3px 9px; }
+  .badge { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px; font-weight: 600; }
+  .s-queued { color: var(--queued); background: var(--queued-bg); }
+  .s-running { color: var(--running); background: var(--running-bg); }
+  .s-done { color: var(--done); background: var(--done-bg); }
+  .s-failed { color: var(--failed); background: var(--failed-bg); }
+  .s-cancelled { color: var(--cancelled); background: var(--cancelled-bg); }
+  .empty { color: var(--muted); text-align: center; padding: 28px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>raed</h1>
+  <span class="sub">resource-aware job runtime</span>
+  <div class="health"><span class="dot" id="dot"></span><span id="health">connecting…</span></div>
+</header>
+
+<main>
+  <section class="panel" aria-labelledby="submit-title">
+    <h2 id="submit-title">Submit a job</h2>
+    <div class="examples" aria-label="Examples">
+      <button type="button" data-ex="hello">echo</button>
+      <button type="button" data-ex="sleep">sleep 20 s</button>
+      <button type="button" data-ex="fail">fails</button>
+      <button type="button" data-ex="timeout">times out</button>
+    </div>
+    <form id="form" autocomplete="off">
+      <label for="name">Name</label>
+      <input id="name" required placeholder="nightly report">
+      <label for="program">Program</label>
+      <input id="program" class="mono" required placeholder="sh">
+      <label for="args">Arguments <span>(split on spaces; quote to keep spaces)</span></label>
+      <input id="args" class="mono" placeholder="-c &quot;echo hi&quot;">
+      <details>
+        <summary>Limits (optional)</summary>
+        <div class="row3">
+          <div><label for="timeout">Timeout ms</label><input id="timeout" type="number" min="1"></div>
+          <div><label for="mem">Memory MiB</label><input id="mem" type="number" min="1"></div>
+          <div><label for="cpu">CPU s</label><input id="cpu" type="number" min="1"></div>
+        </div>
+      </details>
+      <button class="primary" id="submit" type="submit">Submit</button>
+      <div class="msg" id="msg" role="status"></div>
+    </form>
+  </section>
+
+  <section>
+    <div class="stats">
+      <div class="stat"><b id="m-running">–</b><span>running</span></div>
+      <div class="stat"><b id="m-workers">–</b><span>workers</span></div>
+      <div class="stat"><b id="m-completed">–</b><span>completed</span></div>
+      <div class="stat"><b id="m-failed">–</b><span>failed attempts</span></div>
+    </div>
+    <div class="panel">
+      <div class="toolbar" id="filters" role="group" aria-label="Filter by state"></div>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>#</th><th>Name</th><th>State</th><th>Tries</th><th>Last error</th><th></th></tr></thead>
+          <tbody id="rows"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const STATES = ["all", "queued", "running", "done", "failed", "cancelled"];
+let filter = "all";
+let jobs = [];
+let lastJobsText = "";   // redraw only when something changed, so clicks and focus survive
+
+const EXAMPLES = {
+  hello:   { name: "hello", program: "echo", args: "hello from the browser" },
+  sleep:   { name: "long sleep", program: "sleep", args: "20" },
+  fail:    { name: "fails", program: "sh", args: '-c "echo boom >&2; exit 3"' },
+  timeout: { name: "too slow", program: "sleep", args: "10", timeout: 1000 },
+};
+
+/** Splits like a shell, minus everything clever: spaces separate, quotes group. */
+function splitArgs(s) {
+  const out = []; let cur = ""; let quote = null; let has = false;
+  for (const c of s) {
+    if (quote) { if (c === quote) quote = null; else cur += c; }
+    else if (c === '"' || c === "'") { quote = c; has = true; }
+    else if (/\s/.test(c)) { if (cur || has) out.push(cur); cur = ""; has = false; }
+    else { cur += c; has = true; }
+  }
+  if (quote) throw new Error("unclosed quote in arguments");
+  if (cur || has) out.push(cur);
+  return out;
+}
+
+function el(tag, props = {}, ...children) {
+  const e = document.createElement(tag);
+  Object.assign(e, props);
+  for (const c of children) e.append(c);   // strings become text, never HTML
+  return e;
+}
+
+function renderFilters() {
+  const counts = {};
+  for (const j of jobs) counts[j.state] = (counts[j.state] || 0) + 1;
+  const bar = $("filters");
+  bar.replaceChildren(...STATES.map((s) => {
+    const n = s === "all" ? jobs.length : (counts[s] || 0);
+    const b = el("button", { type: "button", className: "chip" + (s === filter ? " on" : "") }, `${s} ${n}`);
+    b.setAttribute("aria-pressed", s === filter);
+    b.onclick = () => { filter = s; render(); };
+    return b;
+  }));
+}
+
+function renderRows() {
+  const shown = jobs.filter((j) => filter === "all" || j.state === filter).slice().reverse();
+  const body = $("rows");
+  if (!shown.length) {
+    body.replaceChildren(el("tr", {}, el("td", { colSpan: 6, className: "empty" },
+      jobs.length ? "No jobs in this state." : "No jobs yet. Submit one on the left.")));
+    return;
+  }
+  body.replaceChildren(...shown.map((j) => {
+    const act = el("td", { className: "act" });
+    if (j.state === "queued" || j.state === "running") {
+      const b = el("button", { type: "button", title: "Cancel this job" }, "Cancel");
+      b.onclick = () => cancel(j.id, b);
+      act.append(b);
+    }
+    return el("tr", {},
+      el("td", { className: "id" }, String(j.id)),
+      el("td", {}, j.name),
+      el("td", {}, el("span", { className: "badge s-" + j.state }, j.state)),
+      el("td", {}, String(j.attempts)),
+      el("td", { className: "err", title: j.last_error || "" }, j.last_error || ""),
+      act);
+  }));
+}
+
+function render() { renderFilters(); renderRows(); }
+
+function metric(text, name) {
+  const m = text.match(new RegExp("^" + name.replace(/[{}"=]/g, "\\$&") + " (\\S+)$", "m"));
+  return m ? Number(m[1]) : null;
+}
+
+function setHealth(kind, label) {
+  $("dot").className = "dot " + kind;
+  $("health").textContent = label;
+}
+
+async function refresh() {
+  try {
+    const [jr, hr, mr] = await Promise.all([fetch("/jobs"), fetch("/health"), fetch("/metrics")]);
+    if (!jr.ok) throw new Error("GET /jobs: " + jr.status);
+    const jobsText = await jr.text();
+    const changed = jobsText !== lastJobsText;
+    lastJobsText = jobsText;
+    jobs = JSON.parse(jobsText);
+    setHealth(hr.ok ? "ok" : "stopping", hr.ok ? "running" : "shutting down");
+    const m = await mr.text();
+    const show = (id, v) => { $(id).textContent = v == null ? "–" : String(v); };
+    show("m-running", metric(m, "runtime_jobs_running"));
+    show("m-workers", metric(m, "runtime_workers"));
+    show("m-completed", metric(m, 'runtime_jobs_finished_total{outcome="completed"}'));
+    show("m-failed", metric(m, 'runtime_jobs_finished_total{outcome="failed"}'));
+    if (changed) render();
+  } catch (e) {
+    setHealth("down", "unreachable");
+  }
+}
+
+async function cancel(id, button) {
+  button.disabled = true;
+  const r = await fetch("/jobs/" + id, { method: "DELETE" });
+  if (!r.ok && r.status !== 409) say("Cancel failed: " + (await r.text()).trim(), true);
+  refresh();
+}
+
+function say(text, isError) {
+  const m = $("msg");
+  m.textContent = text;
+  m.className = "msg " + (isError ? "err" : "ok");
+}
+
+$("form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  let job;
+  try {
+    job = { name: $("name").value.trim(), program: $("program").value.trim(), args: splitArgs($("args").value) };
+  } catch (e) { say(e.message, true); return; }
+  const limits = {};
+  if ($("timeout").value) limits.timeout_ms = Number($("timeout").value);
+  if ($("mem").value) limits.memory_bytes = Number($("mem").value) * 1024 * 1024;
+  if ($("cpu").value) limits.cpu_seconds = Number($("cpu").value);
+  if (Object.keys(limits).length) job.limits = limits;
+
+  $("submit").disabled = true;
+  try {
+    const r = await fetch("/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(job),
+    });
+    const text = await r.text();
+    if (r.ok) say("Submitted job #" + JSON.parse(text).id, false);
+    else say(text.trim(), true);
+  } catch (e) {
+    say("raed is unreachable", true);
+  } finally {
+    $("submit").disabled = false;
+    refresh();
+  }
+});
+
+document.querySelectorAll("[data-ex]").forEach((b) => b.addEventListener("click", () => {
+  const ex = EXAMPLES[b.dataset.ex];
+  $("name").value = ex.name; $("program").value = ex.program; $("args").value = ex.args;
+  $("timeout").value = ex.timeout || ""; $("mem").value = ""; $("cpu").value = "";
+  if (ex.timeout) document.querySelector("details").open = true;
+}));
+
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 1000);
+</script>
+</body>
+</html>

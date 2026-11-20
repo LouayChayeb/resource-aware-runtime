@@ -23,7 +23,29 @@ const MAX_BODY: usize = 1 << 20;
 pub struct Request {
     pub method: String,
     pub path: String,
+    /// Header names as sent; look them up with `header`.
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl Request {
+    /// The value of a header, ignoring the case of its name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Whether the body is declared as JSON (`Content-Type:
+    /// application/json`, parameters such as `; charset=utf-8` allowed).
+    pub fn is_json(&self) -> bool {
+        self.header("content-type").is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +72,14 @@ impl Response {
         }
     }
 
+    pub fn html(status: u16, body: impl Into<String>) -> Self {
+        Response {
+            status,
+            content_type: "text/html; charset=utf-8",
+            body: body.into(),
+        }
+    }
+
     pub fn not_found() -> Self {
         Response::text(404, "not found\n")
     }
@@ -64,6 +94,7 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        415 => "Unsupported Media Type",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -186,10 +217,14 @@ fn serve(mut stream: TcpStream, handler: &impl Fn(&Request) -> Response) -> io::
     let mut first = lines.next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("").to_string();
     let path = first.next().unwrap_or("").to_string();
-    let content_length: usize = lines
+    let headers: Vec<(String, String)> = lines
         .filter_map(|l| l.split_once(':'))
-        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse().ok())
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect();
+    let content_length: usize = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(0);
 
     let response = if content_length > MAX_BODY {
@@ -205,7 +240,12 @@ fn serve(mut stream: TcpStream, handler: &impl Fn(&Request) -> Response) -> io::
             body.extend_from_slice(&chunk[..n]);
         }
         body.truncate(content_length);
-        handler(&Request { method, path, body })
+        handler(&Request {
+            method,
+            path,
+            headers,
+            body,
+        })
     };
 
     write!(
