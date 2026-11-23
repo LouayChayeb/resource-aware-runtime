@@ -81,6 +81,10 @@ build step, no JavaScript libraries, and it only uses the JSON API above.
 any web site send text or form POSTs to `127.0.0.1` without asking; a JSON POST from another site
 needs `raed`'s permission first (a CORS preflight), which it never gives.
 
+**Retries back off.** A failed job waits before its next try: 1 s, then 2 s, 4 s… (at most 5 min,
+`--retry-backoff-ms` changes the start), each with jitter so jobs that failed together don't all
+come back at once.
+
 **Later.** `"delay_ms": 60000` in the job starts it no earlier than a minute from now (at most 30
 days). On PostgreSQL the time comes from the database's clock, so several machines agree on it.
 

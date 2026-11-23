@@ -275,6 +275,56 @@ const MIGRATIONS: &[&str] = &[
 pub struct DurableQueue {
     conn: Mutex<Connection>,
     max_attempts: u32,
+    backoff: Backoff,
+}
+
+/// How long a failed job waits before its next try.
+///
+/// After failure number n the job waits between d/2 and d, where
+/// d = min(base × 2^(n−1), cap). Doubling (exponential backoff) gives a
+/// broken dependency room to recover instead of being hammered; the random-
+/// looking part (jitter, derived from the job id) spreads jobs that failed
+/// together so they don't all come back at the same instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backoff {
+    pub base: Duration,
+    pub cap: Duration,
+}
+
+impl Backoff {
+    /// Retry at once (the default).
+    pub const NONE: Backoff = Backoff {
+        base: Duration::ZERO,
+        cap: Duration::ZERO,
+    };
+
+    /// Exponential backoff from `base`, never more than five minutes.
+    pub fn exponential(base: Duration) -> Backoff {
+        Backoff {
+            base,
+            cap: Duration::from_secs(300),
+        }
+    }
+
+    /// The longest wait after failure number `attempts` (d above).
+    pub fn max_wait(&self, attempts: u32) -> Duration {
+        let factor = 1u32 << attempts.saturating_sub(1).min(20);
+        self.base.saturating_mul(factor).min(self.cap)
+    }
+
+    fn base_ms(&self) -> i64 {
+        self.base.as_millis() as i64
+    }
+
+    fn cap_ms(&self) -> i64 {
+        self.cap.as_millis() as i64
+    }
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Backoff::NONE
+    }
 }
 
 /// Whether a process with this id exists. `kill` with signal 0 checks
@@ -312,7 +362,14 @@ impl DurableQueue {
         Ok(DurableQueue {
             conn: Mutex::new(conn),
             max_attempts,
+            backoff: Backoff::NONE,
         })
+    }
+
+    /// Makes failed jobs wait before they are retried.
+    pub fn with_backoff(mut self, backoff: Backoff) -> Self {
+        self.backoff = backoff;
+        self
     }
 
     pub fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64> {
@@ -464,13 +521,30 @@ impl DurableQueue {
                  WHERE id = ?1 AND state = 'running' AND runner_pid = ?2",
                 params![id, me],
             )?,
+            // A retry waits: d = min(base << (attempts - 1), cap), then
+            // d/2 plus a jitter in 0..=d/2 derived from the id (see Backoff).
+            // With no backoff, d = 0 and the job is due at once.
             Some(e) => conn.execute(
                 "UPDATE jobs SET runner_pid = NULL, last_error = ?3,
+                    run_after = CASE
+                        WHEN NOT cancel_requested AND attempts < ?4
+                        THEN ?5 + min(?6 << min(attempts - 1, 20), ?7) / 2
+                             + (id * 7919 + attempts * 104729)
+                               % (min(?6 << min(attempts - 1, 20), ?7) / 2 + 1)
+                        ELSE run_after END,
                     state = CASE WHEN cancel_requested THEN 'cancelled'
                                  WHEN attempts >= ?4 THEN 'failed'
                                  ELSE 'queued' END
                  WHERE id = ?1 AND state = 'running' AND runner_pid = ?2",
-                params![id, me, e, self.max_attempts],
+                params![
+                    id,
+                    me,
+                    e,
+                    self.max_attempts,
+                    now_ms(),
+                    self.backoff.base_ms(),
+                    self.backoff.cap_ms()
+                ],
             )?,
         };
         Ok(changed == 1)

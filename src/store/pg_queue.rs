@@ -27,7 +27,7 @@ use postgres::{Client, NoTls};
 
 use super::StoreResult;
 use super::queue::{
-    CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, JobQueue, ProcessSpec, QueueEntry,
+    Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, JobQueue, ProcessSpec, QueueEntry,
 };
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
@@ -73,6 +73,7 @@ pub struct PgQueue {
     runner: String,
     lease: Duration,
     max_attempts: u32,
+    backoff: Backoff,
 }
 
 fn opt_i64(v: Option<u64>) -> Option<i64> {
@@ -125,7 +126,14 @@ impl PgQueue {
             runner: format!("{}:{}:{nanos}", host.trim(), std::process::id()),
             lease,
             max_attempts,
+            backoff: Backoff::NONE,
         })
+    }
+
+    /// Makes failed jobs wait before they are retried.
+    pub fn with_backoff(mut self, backoff: Backoff) -> Self {
+        self.backoff = backoff;
+        self
     }
 
     pub fn runner(&self) -> &str {
@@ -243,16 +251,33 @@ impl JobQueue for PgQueue {
         Ok(jobs)
     }
 
+    /// A retried job waits as described in `Backoff`, measured on the
+    /// database's clock like every other time in this queue.
     fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<bool> {
         let changed = self.client.lock().unwrap().execute(
             "UPDATE queue_jobs
                 SET runner = NULL, lease_until = NULL, last_error = $3,
+                    run_after = CASE
+                        WHEN $3::TEXT IS NOT NULL AND NOT cancel_requested AND attempts < $4
+                        THEN now() + (
+                            LEAST($5::bigint << LEAST(attempts - 1, 20), $6::bigint) / 2
+                            + (id * 7919 + attempts * 104729)
+                              % (LEAST($5::bigint << LEAST(attempts - 1, 20), $6::bigint) / 2 + 1)
+                        )::float8 * interval '1 millisecond'
+                        ELSE run_after END,
                     state = CASE WHEN $3::TEXT IS NULL THEN 'done'
                                  WHEN cancel_requested THEN 'cancelled'
                                  WHEN attempts >= $4 THEN 'failed'
                                  ELSE 'queued' END
               WHERE id = $1 AND state = 'running' AND runner = $2",
-            &[&id, &self.runner, &error, &(self.max_attempts as i32)],
+            &[
+                &id,
+                &self.runner,
+                &error,
+                &(self.max_attempts as i32),
+                &(self.backoff.base.as_millis() as i64),
+                &(self.backoff.cap.as_millis() as i64),
+            ],
         )?;
         Ok(changed == 1)
     }

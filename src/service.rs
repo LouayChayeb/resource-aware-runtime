@@ -33,7 +33,7 @@ use crate::measure::http::{HttpServer, Request, Response, metrics_route};
 use crate::store::pg_queue::PgQueue;
 use crate::store::postgres::PgStore;
 use crate::store::queue::{
-    CancelOutcome, DurableQueue, EnqueueOptions, JobQueue, ProcessSpec, QueueEntry,
+    Backoff, CancelOutcome, DurableQueue, EnqueueOptions, JobQueue, ProcessSpec, QueueEntry,
 };
 use crate::store::runner::{RunnerStats, serve_queue};
 use crate::store::sqlite::SqliteStore;
@@ -65,6 +65,9 @@ pub struct ServiceConfig {
     pub workers: usize,
     /// Tries per job before it is marked failed.
     pub max_attempts: u32,
+    /// Wait before the first retry; it doubles with each failure (with
+    /// jitter, at most 5 minutes). Zero: retry at once.
+    pub retry_backoff: Duration,
     /// With a token, every `/jobs` request must send `Authorization: Bearer
     /// <token>`. Without one, raed only answers requests addressed to this
     /// machine (`Host: localhost`, `127.0.0.1` or `[::1]`) and refuses to
@@ -161,11 +164,17 @@ impl Service {
                 queue_path,
                 history_path,
             } => (
-                Arc::new(DurableQueue::open(queue_path, config.max_attempts)?),
+                Arc::new(
+                    DurableQueue::open(queue_path, config.max_attempts)?
+                        .with_backoff(Backoff::exponential(config.retry_backoff)),
+                ),
                 Box::new(SqliteStore::open(history_path)?),
             ),
             Backend::Postgres { url, schema, lease } => (
-                Arc::new(PgQueue::connect(url, schema, *lease, config.max_attempts)?),
+                Arc::new(
+                    PgQueue::connect(url, schema, *lease, config.max_attempts)?
+                        .with_backoff(Backoff::exponential(config.retry_backoff)),
+                ),
                 Box::new(PgStore::connect(url, schema)?),
             ),
         };

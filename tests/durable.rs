@@ -410,3 +410,86 @@ fn a_delayed_job_is_not_claimed_before_its_time() {
     let second: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
     assert_eq!(second, [later], "claimed once its time has come");
 }
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[test]
+fn a_failed_job_waits_longer_after_each_failure() {
+    use runtime::Backoff;
+    use std::time::{Duration, Instant};
+    let backoff = Backoff::exponential(Duration::from_millis(200));
+    let q = DurableQueue::open(temp_queue("backoff"), 4)
+        .unwrap()
+        .with_backoff(backoff);
+    let id = q.enqueue("flaky", &sh("exit 1")).unwrap();
+    for attempt in 1..=3u32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let claimed = q.claim(1).unwrap();
+            if let Some(job) = claimed.first() {
+                assert_eq!(job.attempt, attempt);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "attempt {attempt} never became due"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let before = now_ms();
+        q.complete(id, Some("boom")).unwrap();
+        let after = now_ms();
+
+        let entry = JobQueue::entry(&q, id).unwrap().unwrap();
+        assert_eq!(entry.state, "queued");
+        let due = entry.run_after_ms.unwrap();
+        let max = backoff.max_wait(attempt).as_millis() as i64; // 200, 400, 800
+        assert!(
+            due >= before + max / 2 && due <= after + max,
+            "attempt {attempt}: waits {} ms, expected {}..={} ms",
+            due - before,
+            max / 2,
+            max
+        );
+        assert!(q.claim(1).unwrap().is_empty(), "claimed before its time");
+    }
+}
+
+#[test]
+fn jitter_spreads_jobs_that_failed_together() {
+    use runtime::Backoff;
+    use std::collections::HashSet;
+    use std::time::Duration;
+    let q = DurableQueue::open(temp_queue("jitter"), 3)
+        .unwrap()
+        .with_backoff(Backoff::exponential(Duration::from_secs(1)));
+    for i in 0..20 {
+        q.enqueue(&format!("job {i}"), &sh("exit 1")).unwrap();
+    }
+    let before = now_ms();
+    for job in q.claim(20).unwrap() {
+        q.complete(job.id, Some("the database is down")).unwrap();
+    }
+    let after = now_ms();
+    let due: Vec<i64> = q
+        .entries()
+        .unwrap()
+        .iter()
+        .map(|e| e.run_after_ms.unwrap())
+        .collect();
+    assert!(
+        due.iter().all(|&d| d >= before + 500 && d <= after + 1000),
+        "{due:?}"
+    );
+    let distinct: HashSet<i64> = due.iter().map(|d| d - before).collect();
+    assert!(
+        distinct.len() >= 15,
+        "only {} different retry times: {due:?}",
+        distinct.len()
+    );
+}

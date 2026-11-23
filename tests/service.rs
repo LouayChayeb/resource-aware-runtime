@@ -21,6 +21,7 @@ fn config(name: &str) -> ServiceConfig {
         workers: 2,
         max_attempts: 2,
         token: None,
+        retry_backoff: Duration::ZERO,
     }
 }
 
@@ -169,6 +170,7 @@ fn two_services_share_one_postgres_queue() {
         workers: 2,
         max_attempts: 2,
         token: None,
+        retry_backoff: Duration::ZERO,
     };
     let a = match Service::start(pg("127.0.0.1:0")) {
         Ok(s) => s,

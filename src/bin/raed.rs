@@ -6,6 +6,8 @@
 //!         [--postgres URL [--schema NAME] [--lease-secs S]]
 //!                                            PostgreSQL instead: several raed processes
 //!                                            can share one queue
+//!         [--retry-backoff-ms MS]            wait before the first retry (default 1000),
+//!                                            doubling after each failure, at most 5 min
 //!         [--token TOKEN]                    require `Authorization: Bearer TOKEN` on /jobs
 //!                                            (or set RAE_TOKEN, which `ps` can't show)
 //!
@@ -63,6 +65,9 @@ fn main() {
         backend,
         workers: option("--workers").map_or(4, |w| w.parse().expect("--workers must be a number")),
         max_attempts: 3,
+        retry_backoff: Duration::from_millis(
+            option("--retry-backoff-ms").map_or(1000, |ms| ms.parse().expect("--retry-backoff-ms")),
+        ),
         // Prefer the environment: every user on the machine can read another
         // process's command line, not its environment.
         token: std::env::var("RAE_TOKEN")

@@ -275,3 +275,21 @@ fn a_delayed_job_is_not_claimed_before_its_time() {
     let second: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
     assert_eq!(second, [later]);
 }
+
+#[test]
+fn a_failed_job_waits_before_its_retry() {
+    use runtime::Backoff;
+    let Some(s) = schema() else { return };
+    let backoff = Backoff::exponential(Duration::from_millis(300));
+    let q = queue(&s, Duration::from_secs(30)).with_backoff(backoff);
+    let id = q.enqueue("flaky", &sh("exit 1")).unwrap();
+    q.claim(1).unwrap();
+    assert!(q.complete(id, Some("boom")).unwrap());
+    let entry = q.entry(id).unwrap().unwrap();
+    assert_eq!(entry.state, "queued");
+    assert!(entry.run_after_ms.is_some());
+    assert!(q.claim(1).unwrap().is_empty(), "claimed before its time");
+    thread::sleep(Duration::from_millis(400)); // the first wait is 150..=300 ms
+    let again = q.claim(1).unwrap();
+    assert_eq!((again[0].id, again[0].attempt), (id, 2));
+}

@@ -185,5 +185,8 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **One clock for many machines**: why the PostgreSQL queue computes start times with the database's `now()`, not each runner's clock. Where: `enqueue_with` in `src/store/pg_queue.rs`.
 - [ ] **Polling without spinning**: a loop that finds nothing to do must sleep, or it burns a core on queries (measured: 2,050 ms of CPU in 2 s before the fix, 60 ms after). Where: the sleep at the end of `serve_queue`.
 - [ ] **Default trait methods**: `enqueue` and `enqueue_keyed` are written once in the trait, on top of the one method each backend implements. Where: `trait JobQueue` in `src/store/queue.rs`.
+- [ ] **Exponential backoff**: wait twice as long after each failure, with a cap, so a struggling dependency isn't hammered by retries. Where: `Backoff` and the `run_after` computation in `complete` (both queue files), test `a_failed_job_waits_longer_after_each_failure`.
+- [ ] **Jitter and the thundering herd**: jobs that failed together must not all retry at the same instant. Where: the `id * 7919 + attempts * 104729` term in `complete`, test `jitter_spreads_jobs_that_failed_together`.
+- [ ] **Builder-style options (`with_backoff`)**: add a setting without changing every constructor call. Where: `DurableQueue::with_backoff`, `PgQueue::with_backoff`.
 - [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`
