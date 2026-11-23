@@ -75,6 +75,24 @@ fn jobs_run_in_parallel() {
     );
 }
 
+/// Every other test ends with `shutdown`, which wakes all workers anyway, so
+/// they all still pass if `submit` forgets to wake a sleeping worker (a lost
+/// wake-up). This one checks that a job runs while the pool keeps going.
+#[test]
+fn a_job_submitted_to_idle_workers_runs_before_shutdown() {
+    let mut pool = WorkerPool::new(2);
+    thread::sleep(Duration::from_millis(50)); // both workers are now asleep
+    pool.submit("wake up", || {});
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut finished = 0;
+    while finished == 0 && Instant::now() < deadline {
+        finished = pool.take_finished().len();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(finished, 1, "the job never ran: no worker was woken");
+    pool.shutdown();
+}
+
 #[test]
 fn dropping_the_pool_still_runs_queued_jobs() {
     let counter = Arc::new(AtomicUsize::new(0));
