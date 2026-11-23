@@ -81,6 +81,17 @@ build step, no JavaScript libraries, and it only uses the JSON API above.
 any web site send text or form POSTs to `127.0.0.1` without asking; a JSON POST from another site
 needs `raed`'s permission first (a CORS preflight), which it never gives.
 
+**Access.** Without a token, `raed` only listens on `127.0.0.1` and only answers requests addressed
+to `localhost`/`127.0.0.1`/`[::1]` (403 otherwise, which blocks DNS rebinding). To listen anywhere
+else it needs a token, and then every `/jobs` request must carry it (401 otherwise); the web page
+asks for it once and remembers it in that browser:
+
+```bash
+RAE_TOKEN=$(openssl rand -hex 16) cargo run --release --bin raed -- --listen 0.0.0.0:7878
+curl -H "Authorization: Bearer $RAE_TOKEN" localhost:7878/jobs
+```
+`--token TOKEN` works too, but every user on the machine can see a command line in `ps`.
+
 Ctrl+C (or SIGTERM) stops it gracefully: running jobs finish, queued jobs stay for the next start.
 A job that holds up the shutdown can still be cancelled with `DELETE`.
 

@@ -37,6 +37,10 @@
   }
   header h1 { margin: 0; font-size: 17px; letter-spacing: .2px; }
   header .sub { color: var(--muted); font-size: 13px; }
+  .tokenform { display: flex; gap: 6px; margin-left: auto; }
+  .tokenform[hidden] { display: none; }
+  .tokenform input { width: 220px; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
   .health { margin-left: auto; display: flex; align-items: center; gap: 6px; font-size: 13px; }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
   .dot.ok { background: var(--done); } .dot.stopping { background: var(--queued); }
@@ -100,6 +104,11 @@
 <header>
   <h1>raed</h1>
   <span class="sub">resource-aware job runtime</span>
+  <form id="tokenform" class="tokenform" hidden autocomplete="off">
+    <label for="token" class="sr">API token</label>
+    <input id="token" type="password" placeholder="this raed needs its token">
+    <button type="submit">Use token</button>
+  </form>
   <div class="health"><span class="dot" id="dot"></span><span id="health">connecting…</span></div>
 </header>
 
@@ -158,6 +167,18 @@ const STATES = ["all", "queued", "running", "done", "failed", "cancelled"];
 let filter = "all";
 let jobs = [];
 let lastJobsText = "";   // redraw only when something changed, so clicks and focus survive
+
+// The API token, if this raed uses one. Kept in this browser only.
+let token = "";
+try { token = localStorage.getItem("raed-token") || ""; } catch (e) { /* storage blocked */ }
+function withToken(headers = {}) {
+  if (token) headers["Authorization"] = "Bearer " + token;
+  return headers;
+}
+function askForToken() {
+  $("tokenform").hidden = false;
+  setHealth("down", "token needed");
+}
 
 const EXAMPLES = {
   hello:   { name: "hello", program: "echo", args: "hello from the browser" },
@@ -239,8 +260,12 @@ function setHealth(kind, label) {
 
 async function refresh() {
   try {
-    const [jr, hr, mr] = await Promise.all([fetch("/jobs"), fetch("/health"), fetch("/metrics")]);
+    const [jr, hr, mr] = await Promise.all([
+      fetch("/jobs", { headers: withToken() }), fetch("/health"), fetch("/metrics"),
+    ]);
+    if (jr.status === 401) { askForToken(); return; }
     if (!jr.ok) throw new Error("GET /jobs: " + jr.status);
+    $("tokenform").hidden = true;
     const jobsText = await jr.text();
     const changed = jobsText !== lastJobsText;
     lastJobsText = jobsText;
@@ -260,7 +285,8 @@ async function refresh() {
 
 async function cancel(id, button) {
   button.disabled = true;
-  const r = await fetch("/jobs/" + id, { method: "DELETE" });
+  const r = await fetch("/jobs/" + id, { method: "DELETE", headers: withToken() });
+  if (r.status === 401) { askForToken(); return; }
   if (!r.ok && r.status !== 409) say("Cancel failed: " + (await r.text()).trim(), true);
   refresh();
 }
@@ -286,8 +312,9 @@ $("form").addEventListener("submit", async (ev) => {
   $("submit").disabled = true;
   try {
     const r = await fetch("/jobs", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(job),
+      method: "POST", headers: withToken({ "Content-Type": "application/json" }), body: JSON.stringify(job),
     });
+    if (r.status === 401) { askForToken(); say("This raed needs its token (top right).", true); return; }
     const text = await r.text();
     if (r.ok) say("Submitted job #" + JSON.parse(text).id, false);
     else say(text.trim(), true);
@@ -297,6 +324,15 @@ $("form").addEventListener("submit", async (ev) => {
     $("submit").disabled = false;
     refresh();
   }
+});
+
+$("tokenform").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  token = $("token").value.trim();
+  try { localStorage.setItem("raed-token", token); } catch (e) { /* kept for this visit only */ }
+  $("token").value = "";
+  lastJobsText = "";
+  refresh();
 });
 
 document.querySelectorAll("[data-ex]").forEach((b) => b.addEventListener("click", () => {

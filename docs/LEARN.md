@@ -172,5 +172,11 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Cross-site requests to localhost (CSRF) and CORS preflights**: why any web site could submit jobs to `127.0.0.1` with a text/plain POST, and why requiring JSON stops it. Where: the 415 rule in `route`, `Request::is_json`, test `the_web_page_is_served_and_other_sites_cannot_submit_jobs`.
 - [ ] **Polling vs. pushing updates** (polling, Server-Sent Events, WebSockets), and pausing when the tab is hidden. Where: `refresh` and `setInterval` in `src/ui.html`.
 - [ ] **CSS grid `1fr` vs. `minmax(0, 1fr)`**: why a wide table pushed the page wider than a phone screen. Where: `main` in `src/ui.html`.
+- [ ] **Lost wake-ups hidden by tests**: a test that always ends with `shutdown()` (which wakes everyone) can't see a missing `notify_one`. Where: test `a_job_submitted_to_idle_workers_runs_before_shutdown` in `tests/pool.rs`.
+- [ ] **Bearer tokens**: `Authorization: Bearer <token>`, 401 vs 403, and which routes stay open. Where: `check_access` in `src/service.rs`, test `a_token_protects_the_job_api`.
+- [ ] **Constant-time comparison**: why comparing secrets byte by byte with an early exit leaks them through timing. Where: `same_bytes` in `src/service.rs`.
+- [ ] **DNS rebinding and the `Host` header**: how a web page can reach 127.0.0.1 under its own name, and why checking `Host` stops it. Where: `is_local_host`, test `without_a_token_only_requests_for_localhost_are_served`.
+- [ ] **Secure defaults (fail closed)**: refusing to start in an unsafe setup instead of warning. Where: `check_exposure`, test `raed_refuses_to_listen_publicly_without_a_token`.
+- [ ] **Secrets in the environment vs. the command line**: `ps` shows every process's arguments to every user. Where: `RAE_TOKEN` in `src/bin/raed.rs`.
 - [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`

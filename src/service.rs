@@ -17,6 +17,7 @@
 //! already running finish and are recorded, then everything exits. Jobs still
 //! queued stay in the queue for the next start.
 
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,6 +63,11 @@ pub struct ServiceConfig {
     pub workers: usize,
     /// Tries per job before it is marked failed.
     pub max_attempts: u32,
+    /// With a token, every `/jobs` request must send `Authorization: Bearer
+    /// <token>`. Without one, raed only answers requests addressed to this
+    /// machine (`Host: localhost`, `127.0.0.1` or `[::1]`) and refuses to
+    /// listen on any other address.
+    pub token: Option<String>,
 }
 
 /// The web page served at `GET /`: one file, no build step, compiled into
@@ -137,6 +143,7 @@ pub struct Service {
 
 impl Service {
     pub fn start(config: ServiceConfig) -> StoreResult<Service> {
+        check_exposure(&config.listen, config.token.as_deref())?;
         let (queue, history): (Arc<dyn JobQueue>, Box<dyn HistoryStore>) = match &config.backend {
             Backend::Sqlite {
                 queue_path,
@@ -180,7 +187,11 @@ impl Service {
 
         let http = {
             let stop = Arc::clone(&stop);
+            let token = config.token.clone();
             HttpServer::start(&config.listen, move |req| {
+                if let Some(denied) = check_access(req, token.as_deref()) {
+                    return denied;
+                }
                 route(req, &*queue, &metrics, &stop)
             })?
         };
@@ -212,6 +223,83 @@ impl Service {
         self.http.take(); // stops the HTTP server
         Ok(stats)
     }
+}
+
+/// Refuses to start in a setup where strangers could run commands: listening
+/// on an address other machines can reach, with no token.
+fn check_exposure(listen: &str, token: Option<&str>) -> StoreResult<()> {
+    if token == Some("") {
+        return Err("the token must not be empty".into());
+    }
+    if token.is_some() {
+        return Ok(());
+    }
+    let addrs: Vec<SocketAddr> = listen.to_socket_addrs()?.collect();
+    if addrs.is_empty() || addrs.iter().any(|a| !a.ip().is_loopback()) {
+        return Err(format!(
+            "refusing to listen on {listen} without a token: anyone who can reach it could \
+             run commands on this machine (set a token, or listen on 127.0.0.1)"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Who may talk to raed, checked before any route.
+///
+/// - With a token: the job API needs `Authorization: Bearer <token>`. The
+///   page, `/health` and `/metrics` stay open: the page can do nothing
+///   without the token, and metrics are only counts.
+/// - Without a token: only requests addressed to this machine. A web page
+///   can point its own domain at 127.0.0.1 (DNS rebinding) and then talk to
+///   raed as if it were that site; its requests still carry the site's name
+///   in `Host`, so they are refused.
+fn check_access(req: &Request, token: Option<&str>) -> Option<Response> {
+    match token {
+        Some(token) => {
+            if !req.path.starts_with("/jobs") {
+                return None;
+            }
+            let sent = req
+                .header("authorization")
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .unwrap_or("");
+            if same_bytes(sent.as_bytes(), token.as_bytes()) {
+                None
+            } else {
+                Some(Response::text(
+                    401,
+                    "missing or wrong token (Authorization: Bearer <token>)\n",
+                ))
+            }
+        }
+        None => match req.header("host") {
+            Some(host) if !is_local_host(host) => Some(Response::text(
+                403,
+                "raed without a token only answers requests for localhost\n",
+            )),
+            _ => None,
+        },
+    }
+}
+
+/// Compares in time that depends only on the length, not on where the first
+/// difference is, so an attacker can't guess a token one byte at a time by
+/// timing the answers.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// `localhost:7878`, `127.0.0.1`, `[::1]:7878`, ... (the port is ignored).
+fn is_local_host(host: &str) -> bool {
+    let name = if host.starts_with('[') {
+        host.split_inclusive(']').next().unwrap_or(host)
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    ["localhost", "127.0.0.1", "[::1]"]
+        .iter()
+        .any(|local| name.eq_ignore_ascii_case(local))
 }
 
 fn route(

@@ -20,6 +20,7 @@ fn config(name: &str) -> ServiceConfig {
         },
         workers: 2,
         max_attempts: 2,
+        token: None,
     }
 }
 
@@ -167,6 +168,7 @@ fn two_services_share_one_postgres_queue() {
         },
         workers: 2,
         max_attempts: 2,
+        token: None,
     };
     let a = match Service::start(pg("127.0.0.1:0")) {
         Ok(s) => s,
@@ -271,8 +273,12 @@ fn jobs_can_be_cancelled_over_http_even_while_stopping() {
 
     let stopped = Instant::now();
     let stats = service.wait().unwrap();
-    assert!(stopped.elapsed() < Duration::from_secs(5));
+    let took = stopped.elapsed();
     assert_eq!((stats.cancelled, stats.succeeded), (2, 0), "{stats:?}");
+    assert!(
+        took < Duration::from_secs(5),
+        "stopping took {took:?} after both jobs were cancelled: {stats:?}"
+    );
 }
 
 #[test]
@@ -316,6 +322,160 @@ fn the_web_page_is_served_and_other_sites_cannot_submit_jobs() {
         request(addr, "POST", "/jobs", job).unwrap().0,
         "HTTP/1.1 201 Created"
     );
+    service.stop();
+    service.wait().unwrap();
+}
+
+/// Sends one raw HTTP request with the given extra header lines and returns
+/// the status line.
+fn status_of(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &str,
+) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\n{headers}Content-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer.lines().next().unwrap_or("").to_string()
+}
+
+#[test]
+fn a_token_protects_the_job_api() {
+    let cfg = ServiceConfig {
+        token: Some("s3cret".into()),
+        ..config("token")
+    };
+    let service = Service::start(cfg).unwrap();
+    let addr = service.addr();
+    let host = format!("Host: {addr}\r\n");
+    let job = r#"{"name":"hello","program":"true"}"#;
+
+    for (headers, expected) in [
+        (host.clone(), "HTTP/1.1 401 Unauthorized"),
+        (
+            format!("{host}Authorization: Bearer wrong\r\n"),
+            "HTTP/1.1 401 Unauthorized",
+        ),
+        (
+            format!("{host}Authorization: Bearer s3cre\r\n"),
+            "HTTP/1.1 401 Unauthorized",
+        ),
+        (
+            format!("{host}Authorization: s3cret\r\n"),
+            "HTTP/1.1 401 Unauthorized",
+        ),
+        (
+            format!("{host}Authorization: Bearer s3cret\r\n"),
+            "HTTP/1.1 200 OK",
+        ),
+    ] {
+        assert_eq!(
+            status_of(addr, "GET", "/jobs", &headers, ""),
+            expected,
+            "{headers:?}"
+        );
+    }
+    assert_eq!(
+        status_of(addr, "POST", "/jobs", &host, job),
+        "HTTP/1.1 401 Unauthorized"
+    );
+    assert_eq!(
+        status_of(addr, "DELETE", "/jobs/1", &host, ""),
+        "HTTP/1.1 401 Unauthorized"
+    );
+    let ok = format!("{host}Authorization: Bearer s3cret\r\n");
+    assert_eq!(
+        status_of(addr, "POST", "/jobs", &ok, job),
+        "HTTP/1.1 201 Created"
+    );
+
+    // The page, health and metrics stay open: they show nothing secret.
+    for path in ["/", "/health", "/metrics"] {
+        assert_eq!(
+            status_of(addr, "GET", path, &host, ""),
+            "HTTP/1.1 200 OK",
+            "{path}"
+        );
+    }
+    // With a token, any Host is fine: the token is the protection.
+    assert_eq!(
+        status_of(
+            addr,
+            "GET",
+            "/jobs",
+            "Host: raed.example\r\nAuthorization: Bearer s3cret\r\n",
+            ""
+        ),
+        "HTTP/1.1 200 OK"
+    );
+    service.stop();
+    service.wait().unwrap();
+}
+
+#[test]
+fn without_a_token_only_requests_for_localhost_are_served() {
+    let service = Service::start(config("local-only")).unwrap();
+    let addr = service.addr();
+    let port = addr.port();
+    for host in [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("LOCALHOST:{port}"),
+        "[::1]:7878".to_string(),
+        "localhost".to_string(),
+    ] {
+        assert_eq!(
+            status_of(addr, "GET", "/jobs", &format!("Host: {host}\r\n"), ""),
+            "HTTP/1.1 200 OK",
+            "{host}"
+        );
+    }
+    // A site that pointed its own name at 127.0.0.1 (DNS rebinding).
+    for host in [
+        format!("evil.example:{port}"),
+        "localhost.evil.example".to_string(),
+        "127.0.0.1.evil.example".to_string(),
+    ] {
+        assert_eq!(
+            status_of(addr, "GET", "/jobs", &format!("Host: {host}\r\n"), ""),
+            "HTTP/1.1 403 Forbidden",
+            "{host}"
+        );
+    }
+    service.stop();
+    service.wait().unwrap();
+}
+
+#[test]
+fn raed_refuses_to_listen_publicly_without_a_token() {
+    let public = ServiceConfig {
+        listen: "0.0.0.0:0".into(),
+        ..config("public")
+    };
+    let err = Service::start(public.clone()).err().expect("must refuse");
+    assert!(err.to_string().contains("without a token"), "{err}");
+
+    let empty = ServiceConfig {
+        token: Some(String::new()),
+        ..public.clone()
+    };
+    assert!(Service::start(empty).is_err(), "an empty token is no token");
+
+    let with_token = ServiceConfig {
+        token: Some("s3cret".into()),
+        ..public
+    };
+    let service = Service::start(with_token).unwrap();
     service.stop();
     service.wait().unwrap();
 }
