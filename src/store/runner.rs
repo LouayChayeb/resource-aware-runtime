@@ -142,13 +142,13 @@ pub fn serve_queue(
                 .counts()?
                 .into_iter()
                 .any(|(state, n)| state == "queued" && n > 0);
-            if !queued {
-                if exit_when_empty {
-                    return Ok(stats);
-                }
-                // A service waits for new work; check the queue now and then.
-                thread::sleep(Duration::from_millis(20));
+            if !queued && exit_when_empty {
+                return Ok(stats);
             }
+            // Nothing could be claimed: the queue is empty, or its jobs
+            // aren't due yet (delayed). Wait a little instead of asking the
+            // database again at once, which would spin a core on queries.
+            thread::sleep(Duration::from_millis(20));
         } else if finished.is_empty() {
             thread::sleep(Duration::from_millis(2));
         }

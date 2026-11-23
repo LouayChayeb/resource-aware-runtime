@@ -383,3 +383,30 @@ fn concurrent_submissions_with_one_key_create_one_job() {
         1
     );
 }
+
+#[test]
+fn a_delayed_job_is_not_claimed_before_its_time() {
+    use runtime::EnqueueOptions;
+    use std::time::Duration;
+    let q = DurableQueue::open(temp_queue("delay"), 3).unwrap();
+    let delayed = EnqueueOptions {
+        delay: Some(Duration::from_millis(400)),
+        ..Default::default()
+    };
+    let later = q.enqueue_with("later", &sh("true"), delayed).unwrap().id;
+    let now = q.enqueue("now", &sh("true")).unwrap();
+
+    let first: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(
+        first,
+        [now],
+        "the delayed job waits; the one behind it doesn't"
+    );
+    let entry = JobQueue::entry(&q, later).unwrap().unwrap();
+    assert_eq!(entry.state, "queued");
+    assert!(entry.run_after_ms.is_some());
+
+    thread::sleep(Duration::from_millis(500));
+    let second: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(second, [later], "claimed once its time has come");
+}

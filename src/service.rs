@@ -32,7 +32,9 @@ use crate::isolation::process::ProcessLimits;
 use crate::measure::http::{HttpServer, Request, Response, metrics_route};
 use crate::store::pg_queue::PgQueue;
 use crate::store::postgres::PgStore;
-use crate::store::queue::{CancelOutcome, DurableQueue, JobQueue, ProcessSpec, QueueEntry};
+use crate::store::queue::{
+    CancelOutcome, DurableQueue, EnqueueOptions, JobQueue, ProcessSpec, QueueEntry,
+};
 use crate::store::runner::{RunnerStats, serve_queue};
 use crate::store::sqlite::SqliteStore;
 use crate::store::{HistoryStore, StoreResult};
@@ -84,7 +86,13 @@ pub struct SubmitJob {
     pub args: Vec<String>,
     #[serde(default)]
     pub limits: LimitsJson,
+    /// Don't start before this many milliseconds have passed.
+    #[serde(default)]
+    pub delay_ms: Option<u64>,
 }
+
+/// Longest delay accepted: 30 days.
+const MAX_DELAY_MS: u64 = 30 * 24 * 3600 * 1000;
 
 /// Optional limits in `POST /jobs`; all absent means none.
 #[derive(Debug, Default, Deserialize)]
@@ -121,6 +129,9 @@ pub struct JobView {
     pub state: String,
     pub attempts: u32,
     pub last_error: Option<String>,
+    /// Earliest start (Unix milliseconds) of a delayed job.
+    #[serde(default)]
+    pub run_after_ms: Option<i64>,
 }
 
 impl From<QueueEntry> for JobView {
@@ -131,6 +142,7 @@ impl From<QueueEntry> for JobView {
             state: e.state,
             attempts: e.attempts,
             last_error: e.last_error,
+            run_after_ms: e.run_after_ms,
         }
     }
 }
@@ -373,12 +385,22 @@ fn submit(req: &Request, queue: &dyn JobQueue) -> StoreResult<Response> {
     if job.name.is_empty() || job.program.is_empty() {
         return Ok(Response::text(400, "name and program must not be empty\n"));
     }
+    if job.delay_ms.is_some_and(|d| d > MAX_DELAY_MS) {
+        return Ok(Response::text(
+            400,
+            format!("delay_ms must be at most {MAX_DELAY_MS} (30 days)\n"),
+        ));
+    }
     let spec = ProcessSpec {
         program: job.program,
         args: job.args,
         limits: job.limits.into(),
     };
-    let done = queue.enqueue_keyed(&job.name, &spec, key)?;
+    let options = EnqueueOptions {
+        key,
+        delay: job.delay_ms.map(Duration::from_millis),
+    };
+    let done = queue.enqueue_with(&job.name, &spec, options)?;
     #[derive(Serialize)]
     struct Created {
         id: i64,

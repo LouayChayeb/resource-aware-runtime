@@ -81,6 +81,9 @@ build step, no JavaScript libraries, and it only uses the JSON API above.
 any web site send text or form POSTs to `127.0.0.1` without asking; a JSON POST from another site
 needs `raed`'s permission first (a CORS preflight), which it never gives.
 
+**Later.** `"delay_ms": 60000` in the job starts it no earlier than a minute from now (at most 30
+days). On PostgreSQL the time comes from the database's clock, so several machines agree on it.
+
 **Retrying safely.** Send an `Idempotency-Key` header and a retried submission creates nothing new:
 201 the first time, then 200 with the same job id. The database enforces it (a UNIQUE column), so
 it holds even when several `raed`s receive the same key at once.

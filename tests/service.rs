@@ -530,3 +530,46 @@ fn retrying_a_submission_with_an_idempotency_key_creates_one_job() {
     service.stop();
     service.wait().unwrap();
 }
+
+#[test]
+fn a_delayed_job_runs_after_its_delay() {
+    let service = Service::start(config("delay")).unwrap();
+    let addr = service.addr();
+    let submitted = Instant::now();
+    let (status, body) = post(
+        addr,
+        "/jobs",
+        r#"{"name":"later","program":"true","delay_ms":500}"#,
+    )
+    .unwrap();
+    assert_eq!(status, "HTTP/1.1 201 Created", "{body}");
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let view = |id: i64| {
+        let (_, body) = get(addr, &format!("/jobs/{id}")).unwrap();
+        serde_json::from_str::<JobView>(&body).unwrap()
+    };
+    let first = view(id);
+    assert_eq!(first.state, "queued");
+    assert!(first.run_after_ms.is_some());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while view(id).state != "done" {
+        assert!(Instant::now() < deadline, "never ran");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        submitted.elapsed() >= Duration::from_millis(500),
+        "ran after only {:?}",
+        submitted.elapsed()
+    );
+
+    let too_long = r#"{"name":"x","program":"true","delay_ms":9999999999}"#;
+    assert_eq!(
+        post(addr, "/jobs", too_long).unwrap().0,
+        "HTTP/1.1 400 Bad Request"
+    );
+    service.stop();
+    service.wait().unwrap();
+}

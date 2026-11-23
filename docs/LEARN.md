@@ -181,5 +181,9 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Idempotency keys**: the client names a request so a retry after a timeout can't create a second job; 201 vs 200. Where: `submit` in `src/service.rs`, test `retrying_a_submission_with_an_idempotency_key_creates_one_job`.
 - [ ] **Letting the database enforce uniqueness (`UNIQUE`, `ON CONFLICT DO NOTHING`)**: a check-then-insert in code races; a constraint can't. Where: `enqueue_keyed` and migration 3 in `src/store/queue.rs` and `src/store/pg_queue.rs`, tests `concurrent_submissions_with_one_key_create_one_job`.
 - [ ] **Classifying outcomes honestly**: a cancelled job isn't a failure, and counting it as one hides real failures in the metrics. Where: `Outcome::Cancelled` in `src/exec/job.rs`, the classification in `worker_loop`, the metrics check in `jobs_can_be_cancelled_over_http_even_while_stopping`.
+- [ ] **Delayed jobs**: store an earliest start time and filter on it when claiming. Where: `run_after` and migration 4 in both queue files, `EnqueueOptions`, test `a_delayed_job_is_not_claimed_before_its_time`.
+- [ ] **One clock for many machines**: why the PostgreSQL queue computes start times with the database's `now()`, not each runner's clock. Where: `enqueue_with` in `src/store/pg_queue.rs`.
+- [ ] **Polling without spinning**: a loop that finds nothing to do must sleep, or it burns a core on queries (measured: 2,050 ms of CPU in 2 s before the fix, 60 ms after). Where: the sleep at the end of `serve_queue`.
+- [ ] **Default trait methods**: `enqueue` and `enqueue_keyed` are written once in the trait, on top of the one method each backend implements. Where: `trait JobQueue` in `src/store/queue.rs`.
 - [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`

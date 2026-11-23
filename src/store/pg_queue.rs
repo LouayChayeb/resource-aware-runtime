@@ -26,7 +26,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use postgres::{Client, NoTls};
 
 use super::StoreResult;
-use super::queue::{CancelOutcome, ClaimedJob, Enqueued, JobQueue, ProcessSpec, QueueEntry};
+use super::queue::{
+    CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, JobQueue, ProcessSpec, QueueEntry,
+};
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
 
@@ -61,6 +63,8 @@ const MIGRATIONS: &[&str] = &[
          ADD COLUMN cancel_requested BOOLEAN NOT NULL DEFAULT false;",
     // 3: idempotency keys (NULLs never collide in a UNIQUE column)
     "ALTER TABLE queue_jobs ADD COLUMN idem_key TEXT UNIQUE;",
+    // 4: delayed jobs
+    "ALTER TABLE queue_jobs ADD COLUMN run_after TIMESTAMPTZ;",
 ];
 
 pub struct PgQueue {
@@ -143,25 +147,30 @@ impl JobQueue for PgQueue {
         "postgres"
     }
 
-    fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64> {
-        Ok(self.enqueue_keyed(name, spec, None)?.id)
-    }
-
     /// If another service inserts the same key at the same moment, PostgreSQL
     /// makes this insert wait for that one to commit, then do nothing; the
     /// SELECT that follows (a new snapshot) sees the winner's row.
-    fn enqueue_keyed(
+    ///
+    /// A delay is added to the database's clock (`now()`), not this
+    /// machine's: runners on several machines then all compare against the
+    /// same clock, even if their own clocks disagree.
+    fn enqueue_with(
         &self,
         name: &str,
         spec: &ProcessSpec,
-        key: Option<&str>,
+        options: EnqueueOptions,
     ) -> StoreResult<Enqueued> {
+        let EnqueueOptions { key, delay } = options;
+        let delay_secs: Option<f64> = delay.map(|d| d.as_secs_f64());
         let l = &spec.limits;
         let mut client = self.client.lock().unwrap();
         let row = client.query_opt(
             "INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                                     cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                                     cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key,
+                                     run_after)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                     CASE WHEN $11::float8 IS NULL THEN NULL
+                          ELSE now() + $11::float8 * interval '1 second' END)
              ON CONFLICT (idem_key) DO NOTHING
              RETURNING id",
             &[
@@ -175,6 +184,7 @@ impl JobQueue for PgQueue {
                 &l.cgroup.cpu_percent.map(i64::from),
                 &opt_i64(l.cgroup.max_pids),
                 &key,
+                &delay_secs,
             ],
         )?;
         Ok(match row {
@@ -196,7 +206,8 @@ impl JobQueue for PgQueue {
             "UPDATE queue_jobs
                 SET state = 'running', attempts = attempts + 1, runner = $1,
                     lease_until = now() + make_interval(secs => $2)
-              WHERE id IN (SELECT id FROM queue_jobs WHERE state = 'queued'
+              WHERE id IN (SELECT id FROM queue_jobs
+                           WHERE state = 'queued' AND (run_after IS NULL OR run_after <= now())
                            ORDER BY id LIMIT $3
                            FOR UPDATE SKIP LOCKED)
               RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
@@ -280,7 +291,9 @@ impl JobQueue for PgQueue {
 
     fn entries(&self) -> StoreResult<Vec<QueueEntry>> {
         let rows = self.client.lock().unwrap().query(
-            "SELECT id, name, state, attempts, last_error FROM queue_jobs ORDER BY id",
+            "SELECT id, name, state, attempts, last_error,
+                    (extract(epoch FROM run_after) * 1000)::bigint
+               FROM queue_jobs ORDER BY id",
             &[],
         )?;
         Ok(rows.iter().map(entry_from_row).collect())
@@ -288,7 +301,9 @@ impl JobQueue for PgQueue {
 
     fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>> {
         let row = self.client.lock().unwrap().query_opt(
-            "SELECT id, name, state, attempts, last_error FROM queue_jobs WHERE id = $1",
+            "SELECT id, name, state, attempts, last_error,
+                    (extract(epoch FROM run_after) * 1000)::bigint
+               FROM queue_jobs WHERE id = $1",
             &[&id],
         )?;
         Ok(row.as_ref().map(entry_from_row))
@@ -343,5 +358,6 @@ fn entry_from_row(r: &postgres::Row) -> QueueEntry {
         state: r.get(2),
         attempts: r.get::<_, i32>(3) as u32,
         last_error: r.get(4),
+        run_after_ms: r.get(5),
     }
 }

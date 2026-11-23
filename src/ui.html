@@ -135,6 +135,8 @@
           <div><label for="mem">Memory MiB</label><input id="mem" type="number" min="1"></div>
           <div><label for="cpu">CPU s</label><input id="cpu" type="number" min="1"></div>
         </div>
+        <label for="delay">Start after (seconds)</label>
+        <input id="delay" type="number" min="1" placeholder="right away">
       </details>
       <button class="primary" id="submit" type="submit">Submit</button>
       <div class="msg" id="msg" role="status"></div>
@@ -152,7 +154,7 @@
       <div class="toolbar" id="filters" role="group" aria-label="Filter by state"></div>
       <div class="tablewrap">
         <table>
-          <thead><tr><th>#</th><th>Name</th><th>State</th><th>Tries</th><th>Last error</th><th></th></tr></thead>
+          <thead><tr><th>#</th><th>Name</th><th>State</th><th>Tries</th><th>Note</th><th></th></tr></thead>
           <tbody id="rows"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
         </table>
       </div>
@@ -241,9 +243,17 @@ function renderRows() {
       el("td", {}, j.name),
       el("td", {}, el("span", { className: "badge s-" + j.state }, j.state)),
       el("td", {}, String(j.attempts)),
-      el("td", { className: "err", title: j.last_error || "" }, j.last_error || ""),
+      el("td", { className: "err", title: j.last_error || "" }, note(j)),
       act);
   }));
+}
+
+/** The last column: the error, or when a delayed job will start. */
+function note(j) {
+  if (j.state === "queued" && j.run_after_ms && j.run_after_ms > Date.now()) {
+    return "starts at " + new Date(j.run_after_ms).toLocaleTimeString();
+  }
+  return j.last_error || "";
 }
 
 function render() { renderFilters(); renderRows(); }
@@ -308,6 +318,7 @@ $("form").addEventListener("submit", async (ev) => {
   if ($("mem").value) limits.memory_bytes = Number($("mem").value) * 1024 * 1024;
   if ($("cpu").value) limits.cpu_seconds = Number($("cpu").value);
   if (Object.keys(limits).length) job.limits = limits;
+  if ($("delay").value) job.delay_ms = Number($("delay").value) * 1000;
 
   $("submit").disabled = true;
   try {
@@ -338,7 +349,7 @@ $("tokenform").addEventListener("submit", (ev) => {
 document.querySelectorAll("[data-ex]").forEach((b) => b.addEventListener("click", () => {
   const ex = EXAMPLES[b.dataset.ex];
   $("name").value = ex.name; $("program").value = ex.program; $("args").value = ex.args;
-  $("timeout").value = ex.timeout || ""; $("mem").value = ""; $("cpu").value = "";
+  $("timeout").value = ex.timeout || ""; $("mem").value = ""; $("cpu").value = ""; $("delay").value = "";
   if (ex.timeout) document.querySelector("details").open = true;
 }));
 

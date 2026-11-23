@@ -79,7 +79,18 @@ impl ProcessSpec {
 /// What every durable queue backend can do, so `run_queue` works with any.
 pub trait JobQueue: Send + Sync {
     fn backend(&self) -> &'static str;
-    fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64>;
+    /// Adds a job. Options: an idempotency key (see `enqueue_keyed`) and a
+    /// delay before it may start.
+    fn enqueue_with(
+        &self,
+        name: &str,
+        spec: &ProcessSpec,
+        options: EnqueueOptions,
+    ) -> StoreResult<Enqueued>;
+    /// Adds a job that may start right away.
+    fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64> {
+        Ok(self.enqueue_with(name, spec, EnqueueOptions::default())?.id)
+    }
     /// Like `enqueue`, with an idempotency key: if a job with this key was
     /// already submitted, nothing is added and that job's id comes back with
     /// `created: false`. The database enforces it (a UNIQUE column), so it
@@ -89,8 +100,15 @@ pub trait JobQueue: Send + Sync {
         name: &str,
         spec: &ProcessSpec,
         key: Option<&str>,
-    ) -> StoreResult<Enqueued>;
-    /// Up to `limit` queued jobs, oldest first, now owned by this runner.
+    ) -> StoreResult<Enqueued> {
+        let options = EnqueueOptions {
+            key,
+            ..Default::default()
+        };
+        self.enqueue_with(name, spec, options)
+    }
+    /// Up to `limit` queued jobs whose start time has come, oldest first, now
+    /// owned by this runner.
     fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>>;
     /// `false` if this runner no longer owns the job (it was taken over).
     fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<bool>;
@@ -175,6 +193,25 @@ pub struct QueueEntry {
     pub state: String,
     pub attempts: u32,
     pub last_error: Option<String>,
+    /// Earliest start, in Unix milliseconds; `None`: as soon as a worker is
+    /// free.
+    pub run_after_ms: Option<i64>,
+}
+
+/// Extra choices when submitting a job.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EnqueueOptions<'a> {
+    /// Idempotency key; see `JobQueue::enqueue_keyed`.
+    pub key: Option<&'a str>,
+    /// Don't start the job before this much time has passed.
+    pub delay: Option<Duration>,
+}
+
+/// Milliseconds since the Unix epoch, on this machine's clock.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 const MIGRATIONS: &[&str] = &[
@@ -231,6 +268,8 @@ const MIGRATIONS: &[&str] = &[
     // second job with the same key; NULLs (no key) never collide.
     "ALTER TABLE jobs ADD COLUMN idem_key TEXT;
     CREATE UNIQUE INDEX jobs_by_key ON jobs(idem_key);",
+    // 4: delayed jobs (Unix milliseconds; NULL means no delay)
+    "ALTER TABLE jobs ADD COLUMN run_after INTEGER;",
 ];
 
 pub struct DurableQueue {
@@ -287,6 +326,26 @@ impl DurableQueue {
         spec: &ProcessSpec,
         key: Option<&str>,
     ) -> StoreResult<Enqueued> {
+        self.enqueue_with(
+            name,
+            spec,
+            EnqueueOptions {
+                key,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// See `JobQueue::enqueue_with`. The start time uses this machine's
+    /// clock, which is fine: an SQLite queue lives on one machine.
+    pub fn enqueue_with(
+        &self,
+        name: &str,
+        spec: &ProcessSpec,
+        options: EnqueueOptions,
+    ) -> StoreResult<Enqueued> {
+        let EnqueueOptions { key, delay } = options;
+        let run_after = delay.map(|d| now_ms() + d.as_millis() as i64);
         let args: String = spec
             .args
             .iter()
@@ -299,8 +358,8 @@ impl DurableQueue {
         // and returns no row, instead of failing.
         let inserted = conn.query_row(
             "INSERT INTO jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                               cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                               cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key, run_after)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT (idem_key) DO NOTHING
              RETURNING id",
             params![
@@ -314,6 +373,7 @@ impl DurableQueue {
                 l.cgroup.cpu_percent.map(i64::from),
                 opt_u64(l.cgroup.max_pids),
                 key,
+                run_after,
             ],
             |r| r.get::<_, i64>(0),
         );
@@ -344,11 +404,13 @@ impl DurableQueue {
         let claimed = {
             let mut stmt = tx.prepare(
                 "UPDATE jobs SET state = 'running', attempts = attempts + 1, runner_pid = ?1
-                 WHERE id IN (SELECT id FROM jobs WHERE state = 'queued' ORDER BY id LIMIT ?2)
+                 WHERE id IN (SELECT id FROM jobs
+                              WHERE state = 'queued' AND (run_after IS NULL OR run_after <= ?3)
+                              ORDER BY id LIMIT ?2)
                  RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
                            cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
             )?;
-            let rows = stmt.query_map(params![runner_pid, limit as i64], |r| {
+            let rows = stmt.query_map(params![runner_pid, limit as i64, now_ms()], |r| {
                 let args: String = r.get(3)?;
                 let u = |v: Option<i64>| v.map(|v| v as u64);
                 Ok(ClaimedJob {
@@ -493,8 +555,9 @@ impl DurableQueue {
 
     pub fn entries(&self) -> StoreResult<Vec<QueueEntry>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT id, name, state, attempts, last_error FROM jobs ORDER BY id")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, state, attempts, last_error, run_after FROM jobs ORDER BY id",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok(QueueEntry {
                 id: r.get(0)?,
@@ -502,6 +565,7 @@ impl DurableQueue {
                 state: r.get(2)?,
                 attempts: r.get::<_, i64>(3)? as u32,
                 last_error: r.get(4)?,
+                run_after_ms: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -513,16 +577,13 @@ impl JobQueue for DurableQueue {
     fn backend(&self) -> &'static str {
         "sqlite"
     }
-    fn enqueue_keyed(
+    fn enqueue_with(
         &self,
         name: &str,
         spec: &ProcessSpec,
-        key: Option<&str>,
+        options: EnqueueOptions,
     ) -> StoreResult<Enqueued> {
-        DurableQueue::enqueue_keyed(self, name, spec, key)
-    }
-    fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64> {
-        DurableQueue::enqueue(self, name, spec)
+        DurableQueue::enqueue_with(self, name, spec, options)
     }
     fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>> {
         DurableQueue::claim(self, limit)
@@ -548,7 +609,7 @@ impl JobQueue for DurableQueue {
     fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>> {
         let conn = self.conn.lock().unwrap();
         let row = conn.query_row(
-            "SELECT id, name, state, attempts, last_error FROM jobs WHERE id = ?1",
+            "SELECT id, name, state, attempts, last_error, run_after FROM jobs WHERE id = ?1",
             [id],
             |r| {
                 Ok(QueueEntry {
@@ -557,6 +618,7 @@ impl JobQueue for DurableQueue {
                     state: r.get(2)?,
                     attempts: r.get::<_, i64>(3)? as u32,
                     last_error: r.get(4)?,
+                    run_after_ms: r.get(5)?,
                 })
             },
         );
