@@ -92,10 +92,15 @@ pub struct SubmitJob {
     /// Don't start before this many milliseconds have passed.
     #[serde(default)]
     pub delay_ms: Option<u64>,
+    /// Ids of jobs that must end `done` first.
+    #[serde(default)]
+    pub after: Vec<i64>,
 }
 
 /// Longest delay accepted: 30 days.
 const MAX_DELAY_MS: u64 = 30 * 24 * 3600 * 1000;
+/// Most jobs one job may wait for.
+const MAX_DEPENDENCIES: usize = 50;
 
 /// Optional limits in `POST /jobs`; all absent means none.
 #[derive(Debug, Default, Deserialize)]
@@ -135,6 +140,9 @@ pub struct JobView {
     /// Earliest start (Unix milliseconds) of a delayed job.
     #[serde(default)]
     pub run_after_ms: Option<i64>,
+    /// Jobs this one waits for.
+    #[serde(default)]
+    pub after: Vec<i64>,
 }
 
 impl From<QueueEntry> for JobView {
@@ -146,6 +154,7 @@ impl From<QueueEntry> for JobView {
             attempts: e.attempts,
             last_error: e.last_error,
             run_after_ms: e.run_after_ms,
+            after: e.after,
         }
     }
 }
@@ -400,6 +409,27 @@ fn submit(req: &Request, queue: &dyn JobQueue) -> StoreResult<Response> {
             format!("delay_ms must be at most {MAX_DELAY_MS} (30 days)\n"),
         ));
     }
+    if job.after.len() > MAX_DEPENDENCIES {
+        return Ok(Response::text(
+            400,
+            format!("a job may wait for at most {MAX_DEPENDENCIES} jobs\n"),
+        ));
+    }
+    let mut after = job.after.clone();
+    after.sort_unstable();
+    after.dedup();
+    if after.len() != job.after.len() {
+        return Ok(Response::text(400, "a job is listed twice in \"after\"\n"));
+    }
+    // Only existing jobs: a new job can then never be part of a cycle.
+    for &dep in &after {
+        if queue.entry(dep)?.is_none() {
+            return Ok(Response::text(
+                400,
+                format!("job {dep} in \"after\" doesn't exist\n"),
+            ));
+        }
+    }
     let spec = ProcessSpec {
         program: job.program,
         args: job.args,
@@ -408,6 +438,7 @@ fn submit(req: &Request, queue: &dyn JobQueue) -> StoreResult<Response> {
     let options = EnqueueOptions {
         key,
         delay: job.delay_ms.map(Duration::from_millis),
+        after: &after,
     };
     let done = queue.enqueue_with(&job.name, &spec, options)?;
     #[derive(Serialize)]

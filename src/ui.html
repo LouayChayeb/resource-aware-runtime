@@ -137,6 +137,8 @@
         </div>
         <label for="delay">Start after (seconds)</label>
         <input id="delay" type="number" min="1" placeholder="right away">
+        <label for="after">After jobs (ids, comma-separated)</label>
+        <input id="after" class="mono" placeholder="e.g. 3, 4">
       </details>
       <button class="primary" id="submit" type="submit">Submit</button>
       <div class="msg" id="msg" role="status"></div>
@@ -250,6 +252,13 @@ function renderRows() {
 
 /** The last column: the error, or when a delayed job will start. */
 function note(j) {
+  const waiting = (j.after || []).filter((id) => {
+    const dep = jobs.find((x) => x.id === id);
+    return !dep || dep.state !== "done";
+  });
+  if (j.state === "queued" && waiting.length) {
+    return "waits for " + waiting.map((id) => "#" + id).join(", ");
+  }
   if (j.state === "queued" && j.run_after_ms && j.run_after_ms > Date.now()) {
     return "starts at " + new Date(j.run_after_ms).toLocaleTimeString();
   }
@@ -319,6 +328,9 @@ $("form").addEventListener("submit", async (ev) => {
   if ($("cpu").value) limits.cpu_seconds = Number($("cpu").value);
   if (Object.keys(limits).length) job.limits = limits;
   if ($("delay").value) job.delay_ms = Number($("delay").value) * 1000;
+  const after = $("after").value.split(",").map((s) => s.trim()).filter(Boolean);
+  if (after.some((s) => !/^\d+$/.test(s))) { say("After jobs: job ids separated by commas", true); return; }
+  if (after.length) job.after = after.map(Number);
 
   $("submit").disabled = true;
   try {
@@ -349,7 +361,7 @@ $("tokenform").addEventListener("submit", (ev) => {
 document.querySelectorAll("[data-ex]").forEach((b) => b.addEventListener("click", () => {
   const ex = EXAMPLES[b.dataset.ex];
   $("name").value = ex.name; $("program").value = ex.program; $("args").value = ex.args;
-  $("timeout").value = ex.timeout || ""; $("mem").value = ""; $("cpu").value = ""; $("delay").value = "";
+  $("timeout").value = ex.timeout || ""; $("mem").value = ""; $("cpu").value = ""; $("delay").value = ""; $("after").value = "";
   if (ex.timeout) document.querySelector("details").open = true;
 }));
 

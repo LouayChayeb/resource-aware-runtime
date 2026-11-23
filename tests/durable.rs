@@ -493,3 +493,72 @@ fn jitter_spreads_jobs_that_failed_together() {
         distinct.len()
     );
 }
+
+fn after(deps: &[i64]) -> runtime::EnqueueOptions<'_> {
+    runtime::EnqueueOptions {
+        after: deps,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_job_runs_only_after_the_jobs_it_waits_for() {
+    let q = DurableQueue::open(temp_queue("deps"), 3).unwrap();
+    let a = q.enqueue("a", &sh("true")).unwrap();
+    let b = q
+        .enqueue_with("b after a", &sh("true"), after(&[a]))
+        .unwrap()
+        .id;
+    let c = q.enqueue("c, independent", &sh("true")).unwrap();
+
+    let first: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(first, [a, c], "b waits for a; c, behind it, doesn't");
+    assert_eq!(JobQueue::entry(&q, b).unwrap().unwrap().after, [a]);
+
+    q.complete(a, None).unwrap();
+    let second: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(second, [b]);
+}
+
+#[test]
+fn a_job_waiting_for_a_failed_or_cancelled_job_fails_and_so_does_its_chain() {
+    let q = DurableQueue::open(temp_queue("deps-fail"), 1).unwrap();
+    let a = q.enqueue("a", &sh("exit 1")).unwrap();
+    let b = q
+        .enqueue_with("b after a", &sh("true"), after(&[a]))
+        .unwrap()
+        .id;
+    let c = q
+        .enqueue_with("c after b", &sh("true"), after(&[b]))
+        .unwrap()
+        .id;
+    let d = q.enqueue("d", &sh("true")).unwrap();
+    let e = q
+        .enqueue_with("e after d", &sh("true"), after(&[d]))
+        .unwrap()
+        .id;
+    q.cancel(d).unwrap(); // d never runs
+
+    let claimed: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(claimed, [a]);
+    q.complete(a, Some("exit 1")).unwrap(); // one attempt only: a is failed
+
+    let state = |id| JobQueue::entry(&q, id).unwrap().unwrap();
+    assert!(q.claim(10).unwrap().is_empty());
+    assert_eq!(state(b).state, "failed");
+    assert_eq!(
+        state(b).last_error.as_deref(),
+        Some(format!("job {a} it depends on did not succeed").as_str())
+    );
+    assert_eq!(
+        state(e).state,
+        "failed",
+        "a cancelled dependency fails it too"
+    );
+    assert!(q.claim(10).unwrap().is_empty()); // one more link of the chain
+    assert_eq!(state(c).state, "failed");
+    assert_eq!(
+        state(c).last_error.as_deref(),
+        Some(format!("job {b} it depends on did not succeed").as_str())
+    );
+}

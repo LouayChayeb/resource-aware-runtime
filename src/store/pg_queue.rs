@@ -27,7 +27,8 @@ use postgres::{Client, NoTls};
 
 use super::StoreResult;
 use super::queue::{
-    Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, JobQueue, ProcessSpec, QueueEntry,
+    Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, JobQueue, ProcessSpec,
+    QueueEntry, dependency_failed_sql, group_deps,
 };
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
@@ -65,6 +66,13 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE queue_jobs ADD COLUMN idem_key TEXT UNIQUE;",
     // 4: delayed jobs
     "ALTER TABLE queue_jobs ADD COLUMN run_after TIMESTAMPTZ;",
+    // 5: dependencies. One row per (job, a job it waits for).
+    "CREATE TABLE job_deps (
+        job_id BIGINT NOT NULL REFERENCES queue_jobs(id),
+        dep_id BIGINT NOT NULL REFERENCES queue_jobs(id),
+        PRIMARY KEY (job_id, dep_id)
+    );
+    CREATE INDEX job_deps_by_dep ON job_deps(dep_id);",
 ];
 
 pub struct PgQueue {
@@ -168,11 +176,13 @@ impl JobQueue for PgQueue {
         spec: &ProcessSpec,
         options: EnqueueOptions,
     ) -> StoreResult<Enqueued> {
-        let EnqueueOptions { key, delay } = options;
+        let EnqueueOptions { key, delay, after } = options;
         let delay_secs: Option<f64> = delay.map(|d| d.as_secs_f64());
         let l = &spec.limits;
         let mut client = self.client.lock().unwrap();
-        let row = client.query_opt(
+        // The job and its dependencies are saved together or not at all.
+        let mut tx = client.transaction()?;
+        let row = tx.query_opt(
             "INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
                                      cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key,
                                      run_after)
@@ -195,27 +205,44 @@ impl JobQueue for PgQueue {
                 &delay_secs,
             ],
         )?;
-        Ok(match row {
-            Some(r) => Enqueued {
-                id: r.get(0),
-                created: true,
-            },
+        let done = match row {
+            Some(r) => {
+                let id: i64 = r.get(0);
+                if !after.is_empty() {
+                    tx.execute(
+                        "INSERT INTO job_deps (job_id, dep_id)
+                         SELECT $1, unnest($2::bigint[]) ON CONFLICT DO NOTHING",
+                        &[&id, &after],
+                    )?;
+                }
+                Enqueued { id, created: true }
+            }
             None => Enqueued {
-                id: client
+                id: tx
                     .query_one("SELECT id FROM queue_jobs WHERE idem_key = $1", &[&key])?
                     .get(0),
                 created: false,
             },
-        })
+        };
+        tx.commit()?;
+        Ok(done)
     }
 
     fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>> {
-        let rows = self.client.lock().unwrap().query(
+        let mut client = self.client.lock().unwrap();
+        // A job waiting for one that failed or was cancelled can never run:
+        // fail it now (see `dependency_failed_sql`).
+        client.batch_execute(&dependency_failed_sql("queue_jobs"))?;
+        let rows = client.query(
             "UPDATE queue_jobs
                 SET state = 'running', attempts = attempts + 1, runner = $1,
                     lease_until = now() + make_interval(secs => $2)
               WHERE id IN (SELECT id FROM queue_jobs
                            WHERE state = 'queued' AND (run_after IS NULL OR run_after <= now())
+                             AND NOT EXISTS (SELECT 1 FROM job_deps d
+                                             JOIN queue_jobs p ON p.id = d.dep_id
+                                             WHERE d.job_id = queue_jobs.id
+                                               AND p.state <> 'done')
                            ORDER BY id LIMIT $3
                            FOR UPDATE SKIP LOCKED)
               RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
@@ -315,23 +342,41 @@ impl JobQueue for PgQueue {
     }
 
     fn entries(&self) -> StoreResult<Vec<QueueEntry>> {
-        let rows = self.client.lock().unwrap().query(
+        let mut client = self.client.lock().unwrap();
+        let rows = client.query(
             "SELECT id, name, state, attempts, last_error,
                     (extract(epoch FROM run_after) * 1000)::bigint
                FROM queue_jobs ORDER BY id",
             &[],
         )?;
-        Ok(rows.iter().map(entry_from_row).collect())
+        let pairs = client.query("SELECT job_id, dep_id FROM job_deps", &[])?;
+        let mut deps = group_deps(pairs.iter().map(|r| (r.get(0), r.get(1))));
+        Ok(rows
+            .iter()
+            .map(|r| QueueEntry {
+                after: deps.remove(&r.get::<_, i64>(0)).unwrap_or_default(),
+                ..entry_from_row(r)
+            })
+            .collect())
     }
 
     fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>> {
-        let row = self.client.lock().unwrap().query_opt(
+        let mut client = self.client.lock().unwrap();
+        let row = client.query_opt(
             "SELECT id, name, state, attempts, last_error,
                     (extract(epoch FROM run_after) * 1000)::bigint
                FROM queue_jobs WHERE id = $1",
             &[&id],
         )?;
-        Ok(row.as_ref().map(entry_from_row))
+        let Some(row) = row else { return Ok(None) };
+        let deps = client.query(
+            "SELECT dep_id FROM job_deps WHERE job_id = $1 ORDER BY dep_id",
+            &[&id],
+        )?;
+        Ok(Some(QueueEntry {
+            after: deps.iter().map(|r| r.get(0)).collect(),
+            ..entry_from_row(&row)
+        }))
     }
 
     /// One `UPDATE`: the row lock it takes means a runner claiming at the same
@@ -384,5 +429,6 @@ fn entry_from_row(r: &postgres::Row) -> QueueEntry {
         attempts: r.get::<_, i32>(3) as u32,
         last_error: r.get(4),
         run_after_ms: r.get(5),
+        after: Vec::new(),
     }
 }

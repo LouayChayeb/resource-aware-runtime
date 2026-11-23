@@ -575,3 +575,57 @@ fn a_delayed_job_runs_after_its_delay() {
     service.stop();
     service.wait().unwrap();
 }
+
+#[test]
+fn a_job_submitted_after_another_runs_after_it() {
+    let cfg = ServiceConfig {
+        workers: 2,
+        ..config("deps")
+    };
+    let service = Service::start(cfg).unwrap();
+    let addr = service.addr();
+    let log = std::env::temp_dir().join(format!("rae-deps-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let id = |body: &str| {
+        serde_json::from_str::<serde_json::Value>(body).unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    // a is slow; with two workers b could start at once if it didn't wait.
+    let a_body = format!(
+        r#"{{"name":"a","program":"sh","args":["-c","sleep 0.3; echo A >> {}"]}}"#,
+        log.display()
+    );
+    let a = id(&post(addr, "/jobs", &a_body).unwrap().1);
+    let b_body = format!(
+        r#"{{"name":"b","program":"sh","args":["-c","echo B >> {}"],"after":[{a}]}}"#,
+        log.display()
+    );
+    let b = id(&post(addr, "/jobs", &b_body).unwrap().1);
+
+    let all = wait_until_settled(&service);
+    assert!(all.iter().all(|j| j.state == "done"), "{all:?}");
+    assert_eq!(all.iter().find(|j| j.id == b).unwrap().after, [a]);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "A\nB\n");
+    let _ = std::fs::remove_file(&log);
+
+    for bad in [
+        r#"{"name":"x","program":"true","after":[999]}"#.to_string(),
+        format!(r#"{{"name":"x","program":"true","after":[{a},{a}]}}"#),
+        format!(
+            r#"{{"name":"x","program":"true","after":[{}]}}"#,
+            (1..=51)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    ] {
+        assert_eq!(
+            post(addr, "/jobs", &bad).unwrap().0,
+            "HTTP/1.1 400 Bad Request",
+            "{bad}"
+        );
+    }
+    service.stop();
+    service.wait().unwrap();
+}

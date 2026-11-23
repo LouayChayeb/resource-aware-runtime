@@ -188,5 +188,8 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Exponential backoff**: wait twice as long after each failure, with a cap, so a struggling dependency isn't hammered by retries. Where: `Backoff` and the `run_after` computation in `complete` (both queue files), test `a_failed_job_waits_longer_after_each_failure`.
 - [ ] **Jitter and the thundering herd**: jobs that failed together must not all retry at the same instant. Where: the `id * 7919 + attempts * 104729` term in `complete`, test `jitter_spreads_jobs_that_failed_together`.
 - [ ] **Builder-style options (`with_backoff`)**: add a setting without changing every constructor call. Where: `DurableQueue::with_backoff`, `PgQueue::with_backoff`.
+- [ ] **Job dependencies as a graph (DAG)**: an edge table, a job is claimable only when every job it waits for is `done`. Where: `job_deps` (migration 5) and the `NOT EXISTS` in `claim`, test `a_job_runs_only_after_the_jobs_it_waits_for`.
+- [ ] **Why no cycles can form**: a job may only wait for jobs that already exist (smaller ids). Where: the existence check in `submit`, `src/service.rs`.
+- [ ] **Propagating failure through a chain**: a job waiting for a failed or cancelled one fails too, one link per claim. Where: `dependency_failed_sql` in `src/store/queue.rs`, test `a_job_waiting_for_a_failed_or_cancelled_job_fails_and_so_does_its_chain`.
 - [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`

@@ -27,6 +27,7 @@
 //!   execution, the normal guarantee of job queues. Jobs should therefore be
 //!   idempotent: running one twice must be harmless.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -196,6 +197,8 @@ pub struct QueueEntry {
     /// Earliest start, in Unix milliseconds; `None`: as soon as a worker is
     /// free.
     pub run_after_ms: Option<i64>,
+    /// Jobs this one waits for, oldest first.
+    pub after: Vec<i64>,
 }
 
 /// Extra choices when submitting a job.
@@ -205,6 +208,10 @@ pub struct EnqueueOptions<'a> {
     pub key: Option<&'a str>,
     /// Don't start the job before this much time has passed.
     pub delay: Option<Duration>,
+    /// Jobs (by id) that must end `done` before this one may start. If one
+    /// of them fails or is cancelled, this job fails too. They must exist:
+    /// a job can only wait for older jobs, so there can be no cycles.
+    pub after: &'a [i64],
 }
 
 /// Milliseconds since the Unix epoch, on this machine's clock.
@@ -270,7 +277,43 @@ const MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX jobs_by_key ON jobs(idem_key);",
     // 4: delayed jobs (Unix milliseconds; NULL means no delay)
     "ALTER TABLE jobs ADD COLUMN run_after INTEGER;",
+    // 5: dependencies. One row per (job, a job it waits for).
+    "CREATE TABLE job_deps (
+        job_id INTEGER NOT NULL REFERENCES jobs(id),
+        dep_id INTEGER NOT NULL REFERENCES jobs(id),
+        PRIMARY KEY (job_id, dep_id)
+    );
+    CREATE INDEX job_deps_by_dep ON job_deps(dep_id);",
 ];
+
+/// SQL that fails every queued job waiting for a job that ended `failed` or
+/// `cancelled`, naming the first such job. The same on both backends except
+/// the table name (`jobs` here, `queue_jobs` in PostgreSQL).
+pub(crate) fn dependency_failed_sql(jobs: &str) -> String {
+    format!(
+        "UPDATE {jobs} SET state = 'failed',
+            last_error = 'job ' || (SELECT min(d.dep_id) FROM job_deps d
+                                    JOIN {jobs} p ON p.id = d.dep_id
+                                    WHERE d.job_id = {jobs}.id
+                                      AND p.state IN ('failed', 'cancelled'))
+                         || ' it depends on did not succeed'
+        WHERE state = 'queued'
+          AND EXISTS (SELECT 1 FROM job_deps d JOIN {jobs} p ON p.id = d.dep_id
+                      WHERE d.job_id = {jobs}.id AND p.state IN ('failed', 'cancelled'))"
+    )
+}
+
+/// `job id -> the jobs it waits for`, for every job that waits for any.
+pub(crate) fn group_deps(pairs: impl IntoIterator<Item = (i64, i64)>) -> HashMap<i64, Vec<i64>> {
+    let mut deps: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (job, dep) in pairs {
+        deps.entry(job).or_default().push(dep);
+    }
+    for list in deps.values_mut() {
+        list.sort_unstable();
+    }
+    deps
+}
 
 pub struct DurableQueue {
     conn: Mutex<Connection>,
@@ -401,7 +444,7 @@ impl DurableQueue {
         spec: &ProcessSpec,
         options: EnqueueOptions,
     ) -> StoreResult<Enqueued> {
-        let EnqueueOptions { key, delay } = options;
+        let EnqueueOptions { key, delay, after } = options;
         let run_after = delay.map(|d| now_ms() + d.as_millis() as i64);
         let args: String = spec
             .args
@@ -410,10 +453,12 @@ impl DurableQueue {
             .collect::<Vec<_>>()
             .join(&ARG_SEPARATOR.to_string());
         let l = &spec.limits;
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        // The job and its dependencies are saved together or not at all.
+        let tx = conn.transaction()?;
         // ON CONFLICT DO NOTHING: a key already in the table inserts nothing
         // and returns no row, instead of failing.
-        let inserted = conn.query_row(
+        let inserted = tx.query_row(
             "INSERT INTO jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
                                cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key, run_after)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -434,16 +479,26 @@ impl DurableQueue {
             ],
             |r| r.get::<_, i64>(0),
         );
-        match inserted {
-            Ok(id) => Ok(Enqueued { id, created: true }),
+        let done = match inserted {
+            Ok(id) => {
+                for dep in after {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO job_deps (job_id, dep_id) VALUES (?1, ?2)",
+                        params![id, dep],
+                    )?;
+                }
+                Enqueued { id, created: true }
+            }
             Err(rusqlite::Error::QueryReturnedNoRows) => {
-                let id = conn.query_row("SELECT id FROM jobs WHERE idem_key = ?1", [key], |r| {
+                let id = tx.query_row("SELECT id FROM jobs WHERE idem_key = ?1", [key], |r| {
                     r.get(0)
                 })?;
-                Ok(Enqueued { id, created: false })
+                Enqueued { id, created: false }
             }
-            Err(e) => Err(e.into()),
-        }
+            Err(e) => return Err(e.into()),
+        };
+        tx.commit()?;
+        Ok(done)
     }
 
     /// Claims up to `limit` queued jobs, oldest first, for this process.
@@ -458,11 +513,17 @@ impl DurableQueue {
         // IMMEDIATE: take the write lock before reading, so no other runner
         // can claim the same rows between our SELECT and UPDATE.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A job waiting for one that failed or was cancelled can never run:
+        // fail it now. A chain fails one link per claim, a moment apart.
+        tx.execute(&dependency_failed_sql("jobs"), [])?;
         let claimed = {
             let mut stmt = tx.prepare(
                 "UPDATE jobs SET state = 'running', attempts = attempts + 1, runner_pid = ?1
                  WHERE id IN (SELECT id FROM jobs
                               WHERE state = 'queued' AND (run_after IS NULL OR run_after <= ?3)
+                                AND NOT EXISTS (SELECT 1 FROM job_deps d
+                                                JOIN jobs p ON p.id = d.dep_id
+                                                WHERE d.job_id = jobs.id AND p.state <> 'done')
                               ORDER BY id LIMIT ?2)
                  RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
                            cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
@@ -640,9 +701,19 @@ impl DurableQueue {
                 attempts: r.get::<_, i64>(3)? as u32,
                 last_error: r.get(4)?,
                 run_after_ms: r.get(5)?,
+                after: Vec::new(),
             })
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut entries: Vec<QueueEntry> = rows.collect::<Result<_, _>>()?;
+        let mut deps = {
+            let mut stmt = conn.prepare("SELECT job_id, dep_id FROM job_deps")?;
+            let pairs = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            group_deps(pairs.collect::<Result<Vec<_>, _>>()?)
+        };
+        for e in &mut entries {
+            e.after = deps.remove(&e.id).unwrap_or_default();
+        }
+        Ok(entries)
     }
 }
 
@@ -693,11 +764,18 @@ impl JobQueue for DurableQueue {
                     attempts: r.get::<_, i64>(3)? as u32,
                     last_error: r.get(4)?,
                     run_after_ms: r.get(5)?,
+                    after: Vec::new(),
                 })
             },
         );
         match row {
-            Ok(entry) => Ok(Some(entry)),
+            Ok(mut entry) => {
+                let mut stmt =
+                    conn.prepare("SELECT dep_id FROM job_deps WHERE job_id = ?1 ORDER BY dep_id")?;
+                let deps = stmt.query_map([id], |r| r.get(0))?;
+                entry.after = deps.collect::<Result<_, _>>()?;
+                Ok(Some(entry))
+            }
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }

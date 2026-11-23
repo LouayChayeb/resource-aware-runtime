@@ -293,3 +293,52 @@ fn a_failed_job_waits_before_its_retry() {
     let again = q.claim(1).unwrap();
     assert_eq!((again[0].id, again[0].attempt), (id, 2));
 }
+
+#[test]
+fn dependencies_order_jobs_and_failures_spread() {
+    use runtime::EnqueueOptions;
+    let Some(s) = schema() else { return };
+    let q = PgQueue::connect(&database_url(), &s.0, Duration::from_secs(30), 1).unwrap();
+    let after = |deps: &[i64]| -> Vec<i64> { deps.to_vec() };
+    let a = q.enqueue("a", &sh("true")).unwrap();
+    let deps_b = after(&[a]);
+    let b = q
+        .enqueue_with(
+            "b after a",
+            &sh("true"),
+            EnqueueOptions {
+                after: &deps_b,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+    let f = q.enqueue("f", &sh("exit 1")).unwrap();
+    let deps_g = after(&[f]);
+    let g = q
+        .enqueue_with(
+            "g after f",
+            &sh("true"),
+            EnqueueOptions {
+                after: &deps_g,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+
+    let first: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(first, [a, f]);
+    assert_eq!(q.entry(b).unwrap().unwrap().after, [a]);
+    q.complete(a, None).unwrap();
+    q.complete(f, Some("exit 1")).unwrap(); // max_attempts 1: f is failed
+
+    let second: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(second, [b]);
+    let g_now = q.entry(g).unwrap().unwrap();
+    assert_eq!(g_now.state, "failed");
+    assert_eq!(
+        g_now.last_error.as_deref(),
+        Some(format!("job {f} it depends on did not succeed").as_str())
+    );
+}
