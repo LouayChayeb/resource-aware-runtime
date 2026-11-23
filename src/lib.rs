@@ -35,7 +35,7 @@ pub use memory::thread_cache::{SharedSizeClasses, ThreadCache};
 pub use memory::trace::Trace;
 pub use store::pg_queue::PgQueue;
 pub use store::postgres::PgStore;
-pub use store::queue::{CancelOutcome, DurableQueue, JobQueue, ProcessSpec};
+pub use store::queue::{CancelOutcome, DurableQueue, Enqueued, JobQueue, ProcessSpec};
 pub use store::runner::run_queue;
 pub use store::sqlite::SqliteStore;
 pub use store::{HistoryStore, RunId};

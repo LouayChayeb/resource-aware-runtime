@@ -479,3 +479,46 @@ fn raed_refuses_to_listen_publicly_without_a_token() {
     service.stop();
     service.wait().unwrap();
 }
+
+#[test]
+fn retrying_a_submission_with_an_idempotency_key_creates_one_job() {
+    let service = Service::start(config("idem")).unwrap();
+    let addr = service.addr();
+    let host = format!("Host: {addr}\r\n");
+    let job = r#"{"name":"pay invoice 17","program":"true"}"#;
+    let keyed = format!("{host}Idempotency-Key: invoice-17\r\n");
+
+    assert_eq!(
+        status_of(addr, "POST", "/jobs", &keyed, job),
+        "HTTP/1.1 201 Created"
+    );
+    // The client never saw the answer and sends it again.
+    assert_eq!(
+        status_of(addr, "POST", "/jobs", &keyed, job),
+        "HTTP/1.1 200 OK"
+    );
+    assert_eq!(
+        status_of(addr, "POST", "/jobs", &keyed, job),
+        "HTTP/1.1 200 OK"
+    );
+    assert_eq!(jobs(&service).len(), 1, "one job, not three");
+
+    // Without a key, every POST is a new job.
+    assert_eq!(
+        status_of(addr, "POST", "/jobs", &host, job),
+        "HTTP/1.1 201 Created"
+    );
+    assert_eq!(
+        status_of(addr, "POST", "/jobs", &host, job),
+        "HTTP/1.1 201 Created"
+    );
+    assert_eq!(jobs(&service).len(), 3);
+
+    let too_long = format!("{host}Idempotency-Key: {}\r\n", "k".repeat(201));
+    assert_eq!(
+        status_of(addr, "POST", "/jobs", &too_long, job),
+        "HTTP/1.1 400 Bad Request"
+    );
+    service.stop();
+    service.wait().unwrap();
+}

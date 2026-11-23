@@ -326,7 +326,7 @@ fn route(
             415,
             "send the job as JSON (Content-Type: application/json)\n",
         )),
-        ("POST", "/jobs") => submit(&req.body, queue),
+        ("POST", "/jobs") => submit(req, queue),
         ("GET", "/jobs") => queue
             .entries()
             .map(|e| Response::json(200, &e.into_iter().map(JobView::from).collect::<Vec<_>>())),
@@ -352,8 +352,21 @@ fn route(
     result.unwrap_or_else(|e| Response::text(500, format!("{e}\n")))
 }
 
-fn submit(body: &[u8], queue: &dyn JobQueue) -> StoreResult<Response> {
-    let job: SubmitJob = match serde_json::from_slice(body) {
+/// Longest `Idempotency-Key` accepted.
+const MAX_KEY_LEN: usize = 200;
+
+/// `POST /jobs`. With an `Idempotency-Key` header, sending the same request
+/// again (say, after a timeout, not knowing whether the first one arrived)
+/// creates nothing new: 201 the first time, then 200 with the same id.
+fn submit(req: &Request, queue: &dyn JobQueue) -> StoreResult<Response> {
+    let key = req.header("idempotency-key");
+    if key.is_some_and(|k| k.is_empty() || k.len() > MAX_KEY_LEN) {
+        return Ok(Response::text(
+            400,
+            format!("Idempotency-Key must be 1 to {MAX_KEY_LEN} characters\n"),
+        ));
+    }
+    let job: SubmitJob = match serde_json::from_slice(&req.body) {
         Ok(job) => job,
         Err(e) => return Ok(Response::text(400, format!("invalid job: {e}\n"))),
     };
@@ -365,12 +378,13 @@ fn submit(body: &[u8], queue: &dyn JobQueue) -> StoreResult<Response> {
         args: job.args,
         limits: job.limits.into(),
     };
-    let id = queue.enqueue(&job.name, &spec)?;
+    let done = queue.enqueue_keyed(&job.name, &spec, key)?;
     #[derive(Serialize)]
     struct Created {
         id: i64,
     }
-    Ok(Response::json(201, &Created { id }))
+    let status = if done.created { 201 } else { 200 };
+    Ok(Response::json(status, &Created { id: done.id }))
 }
 
 /// `DELETE /jobs/{id}`:

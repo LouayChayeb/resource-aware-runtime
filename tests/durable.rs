@@ -335,3 +335,51 @@ fn an_old_queue_file_is_upgraded_and_keeps_its_jobs() {
     assert_eq!(kept, [("old done", "done"), ("old queued", "queued")]);
     assert_eq!(q.cancel(entries[1].id).unwrap(), CancelOutcome::Cancelled);
 }
+
+#[test]
+fn the_same_idempotency_key_never_creates_a_second_job() {
+    let q = DurableQueue::open(temp_queue("idem"), 3).unwrap();
+    let first = q.enqueue_keyed("a", &sh("true"), Some("order-17")).unwrap();
+    assert!(first.created);
+    let again = q.enqueue_keyed("a", &sh("true"), Some("order-17")).unwrap();
+    assert_eq!((again.id, again.created), (first.id, false));
+    let other = q.enqueue_keyed("b", &sh("true"), Some("order-18")).unwrap();
+    assert!(other.created && other.id != first.id);
+    // No key: every submission is a new job.
+    let x = q.enqueue_keyed("c", &sh("true"), None).unwrap();
+    let y = q.enqueue_keyed("c", &sh("true"), None).unwrap();
+    assert!(x.created && y.created && x.id != y.id);
+    assert_eq!(q.entries().unwrap().len(), 4);
+}
+
+#[test]
+fn concurrent_submissions_with_one_key_create_one_job() {
+    let path = temp_queue("idem-race");
+    DurableQueue::open(&path, 3).unwrap();
+    let results: Vec<runtime::Enqueued> = thread::scope(|s| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let path = &path;
+                s.spawn(move || {
+                    let q = DurableQueue::open(path, 3).unwrap();
+                    q.enqueue_keyed("retry", &sh("true"), Some("same")).unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(
+        results.iter().filter(|r| r.created).count(),
+        1,
+        "{results:?}"
+    );
+    assert!(results.iter().all(|r| r.id == results[0].id), "{results:?}");
+    assert_eq!(
+        DurableQueue::open(&path, 3)
+            .unwrap()
+            .entries()
+            .unwrap()
+            .len(),
+        1
+    );
+}

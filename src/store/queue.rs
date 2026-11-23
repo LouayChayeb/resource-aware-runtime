@@ -80,6 +80,16 @@ impl ProcessSpec {
 pub trait JobQueue: Send + Sync {
     fn backend(&self) -> &'static str;
     fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64>;
+    /// Like `enqueue`, with an idempotency key: if a job with this key was
+    /// already submitted, nothing is added and that job's id comes back with
+    /// `created: false`. The database enforces it (a UNIQUE column), so it
+    /// holds even when several services submit the same key at once.
+    fn enqueue_keyed(
+        &self,
+        name: &str,
+        spec: &ProcessSpec,
+        key: Option<&str>,
+    ) -> StoreResult<Enqueued>;
     /// Up to `limit` queued jobs, oldest first, now owned by this runner.
     fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>>;
     /// `false` if this runner no longer owns the job (it was taken over).
@@ -106,6 +116,14 @@ pub trait JobQueue: Send + Sync {
     fn cancel(&self, id: i64) -> StoreResult<CancelOutcome>;
     /// Which of `ids` (jobs this runner is running) someone asked to cancel.
     fn cancel_requested(&self, ids: &[i64]) -> StoreResult<Vec<i64>>;
+}
+
+/// What `JobQueue::enqueue_keyed` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enqueued {
+    pub id: i64,
+    /// `false`: the key was already used; `id` is that earlier job.
+    pub created: bool,
 }
 
 /// What `JobQueue::cancel` did.
@@ -209,6 +227,10 @@ const MIGRATIONS: &[&str] = &[
     DROP TABLE jobs;
     ALTER TABLE jobs_new RENAME TO jobs;
     CREATE INDEX jobs_by_state ON jobs(state, id);",
+    // 3: idempotency keys. A UNIQUE index lets the database itself refuse a
+    // second job with the same key; NULLs (no key) never collide.
+    "ALTER TABLE jobs ADD COLUMN idem_key TEXT;
+    CREATE UNIQUE INDEX jobs_by_key ON jobs(idem_key);",
 ];
 
 pub struct DurableQueue {
@@ -255,6 +277,16 @@ impl DurableQueue {
     }
 
     pub fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64> {
+        Ok(self.enqueue_keyed(name, spec, None)?.id)
+    }
+
+    /// See `JobQueue::enqueue_keyed`.
+    pub fn enqueue_keyed(
+        &self,
+        name: &str,
+        spec: &ProcessSpec,
+        key: Option<&str>,
+    ) -> StoreResult<Enqueued> {
         let args: String = spec
             .args
             .iter()
@@ -263,10 +295,14 @@ impl DurableQueue {
             .join(&ARG_SEPARATOR.to_string());
         let l = &spec.limits;
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        // ON CONFLICT DO NOTHING: a key already in the table inserts nothing
+        // and returns no row, instead of failing.
+        let inserted = conn.query_row(
             "INSERT INTO jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                               cg_memory_max, cg_cpu_percent, cg_max_pids)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                               cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (idem_key) DO NOTHING
+             RETURNING id",
             params![
                 name,
                 spec.program,
@@ -277,9 +313,20 @@ impl DurableQueue {
                 opt_u64(l.cgroup.memory_max),
                 l.cgroup.cpu_percent.map(i64::from),
                 opt_u64(l.cgroup.max_pids),
+                key,
             ],
-        )?;
-        Ok(conn.last_insert_rowid())
+            |r| r.get::<_, i64>(0),
+        );
+        match inserted {
+            Ok(id) => Ok(Enqueued { id, created: true }),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                let id = conn.query_row("SELECT id FROM jobs WHERE idem_key = ?1", [key], |r| {
+                    r.get(0)
+                })?;
+                Ok(Enqueued { id, created: false })
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Claims up to `limit` queued jobs, oldest first, for this process.
@@ -465,6 +512,14 @@ impl DurableQueue {
 impl JobQueue for DurableQueue {
     fn backend(&self) -> &'static str {
         "sqlite"
+    }
+    fn enqueue_keyed(
+        &self,
+        name: &str,
+        spec: &ProcessSpec,
+        key: Option<&str>,
+    ) -> StoreResult<Enqueued> {
+        DurableQueue::enqueue_keyed(self, name, spec, key)
     }
     fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64> {
         DurableQueue::enqueue(self, name, spec)

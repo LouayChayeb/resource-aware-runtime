@@ -178,5 +178,7 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **DNS rebinding and the `Host` header**: how a web page can reach 127.0.0.1 under its own name, and why checking `Host` stops it. Where: `is_local_host`, test `without_a_token_only_requests_for_localhost_are_served`.
 - [ ] **Secure defaults (fail closed)**: refusing to start in an unsafe setup instead of warning. Where: `check_exposure`, test `raed_refuses_to_listen_publicly_without_a_token`.
 - [ ] **Secrets in the environment vs. the command line**: `ps` shows every process's arguments to every user. Where: `RAE_TOKEN` in `src/bin/raed.rs`.
+- [ ] **Idempotency keys**: the client names a request so a retry after a timeout can't create a second job; 201 vs 200. Where: `submit` in `src/service.rs`, test `retrying_a_submission_with_an_idempotency_key_creates_one_job`.
+- [ ] **Letting the database enforce uniqueness (`UNIQUE`, `ON CONFLICT DO NOTHING`)**: a check-then-insert in code races; a constraint can't. Where: `enqueue_keyed` and migration 3 in `src/store/queue.rs` and `src/store/pg_queue.rs`, tests `concurrent_submissions_with_one_key_create_one_job`.
 - [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`

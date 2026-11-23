@@ -81,6 +81,14 @@ build step, no JavaScript libraries, and it only uses the JSON API above.
 any web site send text or form POSTs to `127.0.0.1` without asking; a JSON POST from another site
 needs `raed`'s permission first (a CORS preflight), which it never gives.
 
+**Retrying safely.** Send an `Idempotency-Key` header and a retried submission creates nothing new:
+201 the first time, then 200 with the same job id. The database enforces it (a UNIQUE column), so
+it holds even when several `raed`s receive the same key at once.
+
+```bash
+curl -H "Idempotency-Key: invoice-17" --json '{"name":"bill","program":"true"}' localhost:7878/jobs
+```
+
 **Access.** Without a token, `raed` only listens on `127.0.0.1` and only answers requests addressed
 to `localhost`/`127.0.0.1`/`[::1]` (403 otherwise, which blocks DNS rebinding). To listen anywhere
 else it needs a token, and then every `/jobs` request must carry it (401 otherwise); the web page

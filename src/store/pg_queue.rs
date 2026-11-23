@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use postgres::{Client, NoTls};
 
 use super::StoreResult;
-use super::queue::{CancelOutcome, ClaimedJob, JobQueue, ProcessSpec, QueueEntry};
+use super::queue::{CancelOutcome, ClaimedJob, Enqueued, JobQueue, ProcessSpec, QueueEntry};
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
 
@@ -59,6 +59,8 @@ const MIGRATIONS: &[&str] = &[
          ADD CONSTRAINT queue_jobs_state_check
              CHECK (state IN ('queued', 'running', 'done', 'failed', 'cancelled')),
          ADD COLUMN cancel_requested BOOLEAN NOT NULL DEFAULT false;",
+    // 3: idempotency keys (NULLs never collide in a UNIQUE column)
+    "ALTER TABLE queue_jobs ADD COLUMN idem_key TEXT UNIQUE;",
 ];
 
 pub struct PgQueue {
@@ -142,11 +144,26 @@ impl JobQueue for PgQueue {
     }
 
     fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64> {
+        Ok(self.enqueue_keyed(name, spec, None)?.id)
+    }
+
+    /// If another service inserts the same key at the same moment, PostgreSQL
+    /// makes this insert wait for that one to commit, then do nothing; the
+    /// SELECT that follows (a new snapshot) sees the winner's row.
+    fn enqueue_keyed(
+        &self,
+        name: &str,
+        spec: &ProcessSpec,
+        key: Option<&str>,
+    ) -> StoreResult<Enqueued> {
         let l = &spec.limits;
-        let row = self.client.lock().unwrap().query_one(
+        let mut client = self.client.lock().unwrap();
+        let row = client.query_opt(
             "INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                                     cg_memory_max, cg_cpu_percent, cg_max_pids)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+                                     cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (idem_key) DO NOTHING
+             RETURNING id",
             &[
                 &name,
                 &spec.program,
@@ -157,9 +174,21 @@ impl JobQueue for PgQueue {
                 &opt_i64(l.cgroup.memory_max),
                 &l.cgroup.cpu_percent.map(i64::from),
                 &opt_i64(l.cgroup.max_pids),
+                &key,
             ],
         )?;
-        Ok(row.get(0))
+        Ok(match row {
+            Some(r) => Enqueued {
+                id: r.get(0),
+                created: true,
+            },
+            None => Enqueued {
+                id: client
+                    .query_one("SELECT id FROM queue_jobs WHERE idem_key = $1", &[&key])?
+                    .get(0),
+                created: false,
+            },
+        })
     }
 
     fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>> {

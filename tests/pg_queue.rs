@@ -218,3 +218,37 @@ fn a_cancelled_job_whose_lease_expired_is_not_put_back() {
     assert_eq!(other.recover().unwrap(), 1);
     assert_eq!(other.state_of(id).unwrap().unwrap().0, "cancelled");
 }
+
+#[test]
+fn concurrent_submissions_with_one_key_create_one_job() {
+    let Some(s) = schema() else { return };
+    let results: Vec<runtime::Enqueued> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let s = &s;
+                scope.spawn(move || {
+                    let q = queue(s, Duration::from_secs(30));
+                    q.enqueue_keyed("retry", &sh("true"), Some("same")).unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(
+        results.iter().filter(|r| r.created).count(),
+        1,
+        "{results:?}"
+    );
+    assert!(results.iter().all(|r| r.id == results[0].id), "{results:?}");
+    let q = queue(&s, Duration::from_secs(30));
+    assert_eq!(q.entries().unwrap().len(), 1);
+    // A different key, and no key, still create jobs.
+    assert!(
+        q.enqueue_keyed("other", &sh("true"), Some("else"))
+            .unwrap()
+            .created
+    );
+    assert!(q.enqueue_keyed("plain", &sh("true"), None).unwrap().created);
+    assert!(q.enqueue_keyed("plain", &sh("true"), None).unwrap().created);
+    assert_eq!(q.entries().unwrap().len(), 4);
+}
