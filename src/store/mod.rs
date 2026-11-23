@@ -95,6 +95,7 @@ impl<'a> JobRecord<'a> {
             Outcome::Completed => ("completed", None),
             Outcome::Panicked(e) => ("panicked", Some(e.as_str())),
             Outcome::Failed(e) => ("failed", Some(e.as_str())),
+            Outcome::Cancelled => ("cancelled", None),
         };
         let exit = r.process.as_ref().map(|p| match &p.exit {
             ExitKind::Exited(code) => format!("exit {code}"),

@@ -180,5 +180,6 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Secrets in the environment vs. the command line**: `ps` shows every process's arguments to every user. Where: `RAE_TOKEN` in `src/bin/raed.rs`.
 - [ ] **Idempotency keys**: the client names a request so a retry after a timeout can't create a second job; 201 vs 200. Where: `submit` in `src/service.rs`, test `retrying_a_submission_with_an_idempotency_key_creates_one_job`.
 - [ ] **Letting the database enforce uniqueness (`UNIQUE`, `ON CONFLICT DO NOTHING`)**: a check-then-insert in code races; a constraint can't. Where: `enqueue_keyed` and migration 3 in `src/store/queue.rs` and `src/store/pg_queue.rs`, tests `concurrent_submissions_with_one_key_create_one_job`.
+- [ ] **Classifying outcomes honestly**: a cancelled job isn't a failure, and counting it as one hides real failures in the metrics. Where: `Outcome::Cancelled` in `src/exec/job.rs`, the classification in `worker_loop`, the metrics check in `jobs_can_be_cancelled_over_http_even_while_stopping`.
 - [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`

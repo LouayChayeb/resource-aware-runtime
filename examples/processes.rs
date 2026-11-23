@@ -86,6 +86,7 @@ fn main() {
         let outcome = match &r.outcome {
             Outcome::Completed => "ok".to_string(),
             Outcome::Failed(why) | Outcome::Panicked(why) => why.clone(),
+            Outcome::Cancelled => "cancelled".to_string(),
         };
         println!(
             "{:<16} {:>8.0?} {:>8.0?} {:>10}  {outcome}",

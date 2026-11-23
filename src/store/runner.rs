@@ -9,7 +9,6 @@ use super::StoreResult;
 use super::queue::JobQueue;
 use crate::exec::job::{JobId, JobReport, Outcome, Requirements};
 use crate::exec::pool::WorkerPool;
-use crate::isolation::process::ExitKind;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RunnerStats {
@@ -112,14 +111,15 @@ pub fn serve_queue(
             let Some(queue_id) = running.remove(&report.id) else {
                 continue;
             };
+            // A cancelled job is reported like a failure to the queue, which
+            // turns it into `cancelled` (not a retry) because the cancel flag
+            // is set.
             let error = match &report.outcome {
                 Outcome::Completed => None,
                 Outcome::Failed(e) | Outcome::Panicked(e) => Some(e.as_str()),
+                Outcome::Cancelled => Some("cancelled, killed by the runtime"),
             };
-            let was_cancelled = report
-                .process
-                .as_ref()
-                .is_some_and(|p| p.exit == ExitKind::Cancelled);
+            let was_cancelled = report.outcome == Outcome::Cancelled;
             if !queue.complete(queue_id, error)? {
                 stats.rejected += 1;
             } else if was_cancelled {

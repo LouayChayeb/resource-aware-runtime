@@ -271,6 +271,14 @@ fn jobs_can_be_cancelled_over_http_even_while_stopping() {
         "HTTP/1.1 400 Bad Request"
     );
 
+    // Cancelled jobs are counted as cancelled, not as failures.
+    let (_, metrics) = get(addr, "/metrics").unwrap();
+    assert!(
+        metrics.contains("runtime_jobs_finished_total{outcome=\"cancelled\"} 2"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("runtime_jobs_finished_total{outcome=\"failed\"} 0"));
+
     let stopped = Instant::now();
     let stats = service.wait().unwrap();
     let took = stopped.elapsed();

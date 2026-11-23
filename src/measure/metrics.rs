@@ -76,6 +76,7 @@ pub struct Metrics {
     pub completed: AtomicU64,
     pub panicked: AtomicU64,
     pub failed: AtomicU64,
+    pub cancelled: AtomicU64,
     pub running: AtomicU64,
     pub cpu_micros: AtomicU64,
     pub allocated_bytes: AtomicU64,
@@ -146,6 +147,7 @@ impl Metrics {
                 ("completed", get(&self.completed)),
                 ("panicked", get(&self.panicked)),
                 ("failed", get(&self.failed)),
+                ("cancelled", get(&self.cancelled)),
             ],
         );
         metric(

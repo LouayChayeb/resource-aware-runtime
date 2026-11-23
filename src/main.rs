@@ -59,6 +59,7 @@ fn main() {
             Outcome::Completed => "ok".to_string(),
             Outcome::Panicked(msg) => format!("panicked: {msg}"),
             Outcome::Failed(msg) => format!("failed: {msg}"),
+            Outcome::Cancelled => "cancelled".to_string(),
         };
         let u = &r.usage;
         println!(

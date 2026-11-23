@@ -376,6 +376,7 @@ fn worker_loop(worker: usize, shared: Arc<Shared>, reports: Sender<JobReport>) {
         let process = process::take_last_report();
         let outcome = match (result, &process) {
             (Err(payload), _) => Outcome::Panicked(panic_message(&*payload)),
+            (Ok(()), Some(p)) if p.exit == process::ExitKind::Cancelled => Outcome::Cancelled,
             (Ok(()), Some(p)) if !p.succeeded() => Outcome::Failed(p.describe()),
             (Ok(()), _) => Outcome::Completed,
         };
@@ -398,6 +399,7 @@ fn worker_loop(worker: usize, shared: Arc<Shared>, reports: Sender<JobReport>) {
             Outcome::Completed => &metrics.completed,
             Outcome::Panicked(_) => &metrics.panicked,
             Outcome::Failed(_) => &metrics.failed,
+            Outcome::Cancelled => &metrics.cancelled,
         };
         finished.fetch_add(1, Ordering::Relaxed);
 

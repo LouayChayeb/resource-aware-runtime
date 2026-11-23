@@ -174,7 +174,7 @@ fn the_pool_cancels_running_and_queued_process_jobs() {
     for id in [running, queued] {
         let r = reports.iter().find(|r| r.id == id).unwrap();
         assert_eq!(r.process.as_ref().unwrap().exit, ExitKind::Cancelled);
-        assert!(matches!(r.outcome, Outcome::Failed(_)));
+        assert_eq!(r.outcome, Outcome::Cancelled);
     }
     assert!(
         reports[0].ran < Duration::from_secs(2),

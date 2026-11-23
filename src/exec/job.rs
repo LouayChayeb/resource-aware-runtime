@@ -53,6 +53,9 @@ pub enum Outcome {
     Panicked(String),
     /// A process job that didn't exit with code 0.
     Failed(String),
+    /// A process job someone cancelled: killed by the runtime, or never
+    /// started. Not a failure: nothing went wrong, and it is never retried.
+    Cancelled,
 }
 
 /// What happened to one job, sent back by the worker that ran it.
