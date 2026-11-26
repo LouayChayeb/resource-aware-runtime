@@ -36,7 +36,8 @@ pub use memory::trace::Trace;
 pub use store::pg_queue::PgQueue;
 pub use store::postgres::PgStore;
 pub use store::queue::{
-    Backoff, CancelOutcome, DurableQueue, EnqueueOptions, Enqueued, JobQueue, ProcessSpec,
+    Backoff, CancelOutcome, DurableQueue, EnqueueOptions, Enqueued, JobOutput, JobQueue,
+    ProcessSpec,
 };
 pub use store::runner::run_queue;
 pub use store::sqlite::SqliteStore;

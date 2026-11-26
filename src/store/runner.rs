@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::StoreResult;
-use super::queue::JobQueue;
+use super::queue::{JobOutput, JobQueue};
 use crate::exec::job::{JobId, JobReport, Outcome, Requirements};
 use crate::exec::pool::WorkerPool;
 
@@ -120,6 +120,18 @@ pub fn serve_queue(
                 Outcome::Cancelled => Some("cancelled, killed by the runtime"),
             };
             let was_cancelled = report.outcome == Outcome::Cancelled;
+            // Keep what the attempt printed and used, so `GET
+            // /jobs/{id}/output` can show why it failed, not only that it did.
+            if let Some(p) = &report.process {
+                let output = JobOutput {
+                    stdout: p.stdout.clone(),
+                    stderr: p.stderr.clone(),
+                    ran_ms: p.wall.as_millis() as i64,
+                    cpu_ms: (p.user_cpu + p.system_cpu).as_millis() as i64,
+                    max_rss_bytes: p.max_rss as i64,
+                };
+                queue.record_output(queue_id, &output)?;
+            }
             if !queue.complete(queue_id, error)? {
                 stats.rejected += 1;
             } else if was_cancelled {

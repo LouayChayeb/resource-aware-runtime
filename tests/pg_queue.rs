@@ -342,3 +342,23 @@ fn dependencies_order_jobs_and_failures_spread() {
         Some(format!("job {f} it depends on did not succeed").as_str())
     );
 }
+
+#[test]
+fn only_the_owner_can_record_a_jobs_output() {
+    let Some(s) = schema() else { return };
+    let owner = queue(&s, Duration::from_secs(30));
+    let other = queue(&s, Duration::from_secs(30));
+    let id = owner.enqueue("a", &sh("true")).unwrap();
+    owner.claim(1).unwrap();
+    let out = runtime::JobOutput {
+        stderr: "boom\n".into(),
+        ran_ms: 7,
+        cpu_ms: 3,
+        max_rss_bytes: 4096,
+        ..Default::default()
+    };
+    assert!(!other.record_output(id, &out).unwrap(), "not its job");
+    assert!(owner.output(id).unwrap().is_none());
+    assert!(owner.record_output(id, &out).unwrap());
+    assert_eq!(other.output(id).unwrap(), Some(out));
+}

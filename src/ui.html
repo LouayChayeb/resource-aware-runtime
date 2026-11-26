@@ -98,6 +98,13 @@
   .s-failed { color: var(--failed); background: var(--failed-bg); }
   .s-cancelled { color: var(--cancelled); background: var(--cancelled-bg); }
   .empty { color: var(--muted); text-align: center; padding: 28px 0; }
+  .link { background: none; border: 0; padding: 0; color: var(--accent); text-align: left; }
+  .link:hover { text-decoration: underline; }
+  .output { margin-top: 16px; }
+  .output h2 { margin: 0; } .output h3 { font-size: 12px; color: var(--muted); margin: 12px 0 4px; }
+  .output pre { margin: 0; padding: 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 7px;
+                font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; }
+  .outmeta { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
 </style>
 </head>
 <body>
@@ -160,6 +167,13 @@
           <tbody id="rows"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
         </table>
       </div>
+    </div>
+    <div class="panel output" id="outpanel" hidden>
+      <div class="toolbar"><h2 id="outtitle">Output</h2>
+        <button type="button" id="outclose" class="count">Close</button></div>
+      <p class="outmeta" id="outmeta"></p>
+      <h3>stdout</h3><pre id="outstdout"></pre>
+      <h3>stderr</h3><pre id="outstderr"></pre>
     </div>
   </section>
 </main>
@@ -242,7 +256,11 @@ function renderRows() {
     }
     return el("tr", {},
       el("td", { className: "id" }, String(j.id)),
-      el("td", {}, j.name),
+      el("td", {}, (() => {
+        const b = el("button", { type: "button", className: "link", title: "Show its output" }, j.name);
+        b.onclick = () => showOutput(j);
+        return b;
+      })()),
       el("td", {}, el("span", { className: "badge s-" + j.state }, j.state)),
       el("td", {}, String(j.attempts)),
       el("td", { className: "err", title: j.last_error || "" }, note(j)),
@@ -266,6 +284,23 @@ function note(j) {
 }
 
 function render() { renderFilters(); renderRows(); }
+
+/** Shows what a job's last finished attempt printed (as text, never HTML). */
+async function showOutput(j) {
+  $("outpanel").hidden = false;
+  $("outtitle").textContent = "#" + j.id + " " + j.name;
+  $("outmeta").textContent = "loading…";
+  $("outstdout").textContent = ""; $("outstderr").textContent = "";
+  const r = await fetch("/jobs/" + j.id + "/output", { headers: withToken() });
+  if (r.status === 401) { askForToken(); return; }
+  if (!r.ok) { $("outmeta").textContent = (await r.text()).trim(); return; }
+  const o = await r.json();
+  const mib = (o.max_rss_bytes / 1048576).toFixed(1);
+  $("outmeta").textContent = `last attempt: ran ${o.ran_ms} ms, CPU ${o.cpu_ms} ms, peak memory ${mib} MiB`;
+  $("outstdout").textContent = o.stdout || "(nothing)";
+  $("outstderr").textContent = o.stderr || "(nothing)";
+  $("outpanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
 
 function metric(text, name) {
   const m = text.match(new RegExp("^" + name.replace(/[{}"=]/g, "\\$&") + " (\\S+)$", "m"));
@@ -348,6 +383,8 @@ $("form").addEventListener("submit", async (ev) => {
     refresh();
   }
 });
+
+$("outclose").onclick = () => { $("outpanel").hidden = true; };
 
 $("tokenform").addEventListener("submit", (ev) => {
   ev.preventDefault();

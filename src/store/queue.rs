@@ -135,6 +135,27 @@ pub trait JobQueue: Send + Sync {
     fn cancel(&self, id: i64) -> StoreResult<CancelOutcome>;
     /// Which of `ids` (jobs this runner is running) someone asked to cancel.
     fn cancel_requested(&self, ids: &[i64]) -> StoreResult<Vec<i64>>;
+    /// Saves what the job's attempt printed and used. Only the runner that
+    /// still owns the job may (the same fencing as `complete`): `false` if it
+    /// was taken over meanwhile.
+    fn record_output(&self, id: i64, output: &JobOutput) -> StoreResult<bool>;
+    /// What the job's last finished attempt printed and used; `None` if no
+    /// attempt has finished yet (or there is no such job).
+    fn output(&self, id: i64) -> StoreResult<Option<JobOutput>>;
+}
+
+/// What one attempt of a process job printed and used. Output is capped at
+/// 64 KiB per stream when it is captured.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JobOutput {
+    pub stdout: String,
+    pub stderr: String,
+    /// Wall-clock time of the attempt.
+    pub ran_ms: i64,
+    /// CPU time the job's process used (user + system).
+    pub cpu_ms: i64,
+    /// Most RAM the process held at once.
+    pub max_rss_bytes: i64,
 }
 
 /// What `JobQueue::enqueue_keyed` did.
@@ -284,6 +305,12 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (job_id, dep_id)
     );
     CREATE INDEX job_deps_by_dep ON job_deps(dep_id);",
+    // 6: what the last attempt printed and used
+    "ALTER TABLE jobs ADD COLUMN stdout TEXT;
+    ALTER TABLE jobs ADD COLUMN stderr TEXT;
+    ALTER TABLE jobs ADD COLUMN ran_ms INTEGER;
+    ALTER TABLE jobs ADD COLUMN cpu_ms INTEGER;
+    ALTER TABLE jobs ADD COLUMN max_rss_bytes INTEGER;",
 ];
 
 /// SQL that fails every queued job waiting for a job that ended `failed` or
@@ -750,6 +777,44 @@ impl JobQueue for DurableQueue {
     }
     fn cancel_requested(&self, ids: &[i64]) -> StoreResult<Vec<i64>> {
         DurableQueue::cancel_requested(self, ids)
+    }
+    fn record_output(&self, id: i64, o: &JobOutput) -> StoreResult<bool> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE jobs SET stdout = ?2, stderr = ?3, ran_ms = ?4, cpu_ms = ?5, max_rss_bytes = ?6
+             WHERE id = ?1 AND state = 'running' AND runner_pid = ?7",
+            params![
+                id,
+                o.stdout,
+                o.stderr,
+                o.ran_ms,
+                o.cpu_ms,
+                o.max_rss_bytes,
+                std::process::id() as i64
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+    fn output(&self, id: i64) -> StoreResult<Option<JobOutput>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT stdout, stderr, ran_ms, cpu_ms, max_rss_bytes FROM jobs
+             WHERE id = ?1 AND ran_ms IS NOT NULL",
+            [id],
+            |r| {
+                Ok(JobOutput {
+                    stdout: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    stderr: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    ran_ms: r.get(2)?,
+                    cpu_ms: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    max_rss_bytes: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                })
+            },
+        );
+        match row {
+            Ok(output) => Ok(Some(output)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
     fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>> {
         let conn = self.conn.lock().unwrap();

@@ -366,6 +366,11 @@ fn route(
         ("GET", "/jobs") => queue
             .entries()
             .map(|e| Response::json(200, &e.into_iter().map(JobView::from).collect::<Vec<_>>())),
+        // What the last finished attempt printed and used. Separate from the
+        // job itself: output can be 128 KiB, the job list shouldn't be.
+        ("GET", _) if path.starts_with("/jobs/") && path.ends_with("/output") => {
+            job_output(&path["/jobs/".len()..path.len() - "/output".len()], queue)
+        }
         ("GET", _) if path.starts_with("/jobs/") => match path["/jobs/".len()..].parse::<i64>() {
             Err(_) => Ok(Response::text(400, "job id must be a number\n")),
             Ok(id) => queue.entry(id).map(|entry| {
@@ -386,6 +391,22 @@ fn route(
         _ => Ok(Response::text(405, "method not allowed\n")),
     };
     result.unwrap_or_else(|e| Response::text(500, format!("{e}\n")))
+}
+
+/// `GET /jobs/{id}/output`: 200 with stdout, stderr and what the last
+/// finished attempt used; 404 if the job doesn't exist or hasn't finished
+/// an attempt yet.
+fn job_output(id: &str, queue: &dyn JobQueue) -> StoreResult<Response> {
+    let Ok(id) = id.parse::<i64>() else {
+        return Ok(Response::text(400, "job id must be a number\n"));
+    };
+    Ok(match queue.output(id)? {
+        Some(output) => Response::json(200, &output),
+        None if queue.entry(id)?.is_some() => {
+            Response::text(404, "no attempt of this job has finished yet\n")
+        }
+        None => Response::not_found(),
+    })
 }
 
 /// Longest `Idempotency-Key` accepted.

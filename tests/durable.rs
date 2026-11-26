@@ -562,3 +562,21 @@ fn a_job_waiting_for_a_failed_or_cancelled_job_fails_and_so_does_its_chain() {
         Some(format!("job {b} it depends on did not succeed").as_str())
     );
 }
+
+#[test]
+fn only_the_owner_can_record_a_jobs_output() {
+    let q = DurableQueue::open(temp_queue("output"), 3).unwrap();
+    let a = q.enqueue("a", &sh("true")).unwrap();
+    let b = q.enqueue("b", &sh("true")).unwrap();
+    q.claim_for(1, dead_pid()).unwrap(); // a: owned by a runner that died
+    q.claim(1).unwrap(); // b: ours
+    let out = runtime::JobOutput {
+        stdout: "hello\n".into(),
+        ran_ms: 12,
+        ..Default::default()
+    };
+    assert!(!q.record_output(a, &out).unwrap(), "not ours");
+    assert!(q.output(a).unwrap().is_none());
+    assert!(q.record_output(b, &out).unwrap());
+    assert_eq!(q.output(b).unwrap(), Some(out));
+}

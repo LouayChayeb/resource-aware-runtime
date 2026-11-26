@@ -99,6 +99,7 @@ curl --json '{"name":"hello","program":"echo","args":["hi"]}' localhost:7878/job
 curl --json '{"name":"capped","program":"sh","args":["-c","sleep 5"],"limits":{"timeout_ms":1000}}' localhost:7878/jobs
 curl localhost:7878/jobs                # every job with its state and attempts
 curl localhost:7878/jobs/1
+curl localhost:7878/jobs/1/output       # what its last attempt printed (stdout, stderr) and used
 curl -X DELETE localhost:7878/jobs/2   # cancel: 200 if it was queued, 202 if running (killed
                                         #  within ~0.1 s), 409 if already finished
 curl localhost:7878/metrics             # Prometheus metrics

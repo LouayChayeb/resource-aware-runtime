@@ -641,3 +641,66 @@ fn a_job_submitted_after_another_runs_after_it() {
     service.stop();
     service.wait().unwrap();
 }
+
+#[test]
+fn a_jobs_output_shows_why_it_failed() {
+    let service = Service::start(config("output")).unwrap();
+    let addr = service.addr();
+    let id = |body: &str| {
+        serde_json::from_str::<serde_json::Value>(body).unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    let failing = r#"{"name":"noisy","program":"sh","args":["-c","echo working; echo cannot connect to db >&2; exit 3"]}"#;
+    let job = id(&post(addr, "/jobs", failing).unwrap().1);
+    let slow = id(&post(
+        addr,
+        "/jobs",
+        r#"{"name":"slow","program":"sleep","args":["30"]}"#,
+    )
+    .unwrap()
+    .1);
+
+    let all = {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let all = jobs(&service);
+            if all.iter().any(|j| j.id == job && j.state == "failed") {
+                break all;
+            }
+            assert!(Instant::now() < deadline, "never failed: {all:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(
+        all.iter()
+            .find(|j| j.id == job)
+            .unwrap()
+            .last_error
+            .as_deref(),
+        Some("exited with code 3")
+    );
+
+    let (status, body) = get(addr, &format!("/jobs/{job}/output")).unwrap();
+    assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
+    let output: runtime::JobOutput = serde_json::from_str(&body).unwrap();
+    assert_eq!(output.stdout, "working\n");
+    assert_eq!(output.stderr, "cannot connect to db\n");
+    assert!(output.ran_ms >= 0 && output.max_rss_bytes > 0, "{output:?}");
+
+    assert_eq!(
+        get(addr, &format!("/jobs/{slow}/output")).unwrap().0,
+        "HTTP/1.1 404 Not Found"
+    );
+    assert_eq!(
+        get(addr, "/jobs/999/output").unwrap().0,
+        "HTTP/1.1 404 Not Found"
+    );
+    assert_eq!(
+        get(addr, "/jobs/abc/output").unwrap().0,
+        "HTTP/1.1 400 Bad Request"
+    );
+    runtime::measure::http::request(addr, "DELETE", &format!("/jobs/{slow}"), "").unwrap();
+    service.stop();
+    service.wait().unwrap();
+}

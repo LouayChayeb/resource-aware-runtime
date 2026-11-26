@@ -27,7 +27,7 @@ use postgres::{Client, NoTls};
 
 use super::StoreResult;
 use super::queue::{
-    Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, JobQueue, ProcessSpec,
+    Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, JobOutput, JobQueue, ProcessSpec,
     QueueEntry, dependency_failed_sql, group_deps,
 };
 use crate::isolation::cgroup::CgroupLimits;
@@ -73,6 +73,13 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (job_id, dep_id)
     );
     CREATE INDEX job_deps_by_dep ON job_deps(dep_id);",
+    // 6: what the last attempt printed and used
+    "ALTER TABLE queue_jobs
+         ADD COLUMN stdout TEXT,
+         ADD COLUMN stderr TEXT,
+         ADD COLUMN ran_ms BIGINT,
+         ADD COLUMN cpu_ms BIGINT,
+         ADD COLUMN max_rss_bytes BIGINT;",
 ];
 
 pub struct PgQueue {
@@ -407,6 +414,39 @@ impl JobQueue for PgQueue {
             &[&ids, &self.runner],
         )?;
         Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
+    fn record_output(&self, id: i64, o: &JobOutput) -> StoreResult<bool> {
+        let changed = self.client.lock().unwrap().execute(
+            "UPDATE queue_jobs
+                SET stdout = $2, stderr = $3, ran_ms = $4, cpu_ms = $5, max_rss_bytes = $6
+              WHERE id = $1 AND runner = $7 AND state = 'running'",
+            &[
+                &id,
+                &o.stdout,
+                &o.stderr,
+                &o.ran_ms,
+                &o.cpu_ms,
+                &o.max_rss_bytes,
+                &self.runner,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    fn output(&self, id: i64) -> StoreResult<Option<JobOutput>> {
+        let row = self.client.lock().unwrap().query_opt(
+            "SELECT stdout, stderr, ran_ms, cpu_ms, max_rss_bytes FROM queue_jobs
+              WHERE id = $1 AND ran_ms IS NOT NULL",
+            &[&id],
+        )?;
+        Ok(row.map(|r| JobOutput {
+            stdout: r.get::<_, Option<String>>(0).unwrap_or_default(),
+            stderr: r.get::<_, Option<String>>(1).unwrap_or_default(),
+            ran_ms: r.get(2),
+            cpu_ms: r.get::<_, Option<i64>>(3).unwrap_or(0),
+            max_rss_bytes: r.get::<_, Option<i64>>(4).unwrap_or(0),
+        }))
     }
 
     fn counts(&self) -> StoreResult<Vec<(String, u64)>> {
