@@ -194,7 +194,13 @@ impl Service {
 
         let runner = {
             let (queue, stop) = (Arc::clone(&queue), Arc::clone(&stop));
-            let in_flight = config.workers * 2;
+            // Claim only as many jobs as there are workers, so every claimed
+            // job starts at once and "running" in the API is true. Claiming
+            // more would keep workers busier between jobs, but extra jobs
+            // would wait inside this process while showing "running".
+            // Measured: about 1 ms of idle per job per worker (20 % slower on
+            // 1 ms jobs, ~0.1 % on 1 s jobs).
+            let in_flight = config.workers;
             thread::Builder::new()
                 .name("runner".into())
                 .spawn(move || {

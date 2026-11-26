@@ -1,11 +1,42 @@
 # runtime
 
-A resource-aware execution runtime in Rust. You submit jobs; a worker pool
-schedules them, measures the CPU time and memory each one uses, enforces
-limits, and runs them either as threads or as isolated processes. It also
-contains the memory allocators it was built to study.
+A resource-aware execution runtime in Rust, and `raed`, the service built on it. People hand it
+jobs (programs to run); it decides when each one runs, watches what each one uses, stops the ones
+that misbehave, and remembers everything, even through a crash. It also contains the memory
+allocators it was built to study.
 
 Built on Linux (Ubuntu under WSL2). Concepts behind each part: [docs/LEARN.md](docs/LEARN.md).
+
+## What it promises
+
+| Promise | How |
+|---|---|
+| **Use the machine fully, without overloading it** | A fixed pool of workers; a bounded queue that pushes back or refuses when full; a memory budget jobs reserve from; swappable schedulers (FIFO, skip-ahead, priority with aging); a work-stealing pool for jobs that spawn jobs. |
+| **One bad job never hurts the others** | Panics are caught per job; process jobs run under memory, CPU-time and wall-clock limits, optionally in their own cgroup; jobs can be cancelled; the service needs a token to be exposed and only answers local requests without one. |
+| **An accepted job is never lost** | Jobs are written to SQLite or PostgreSQL before `raed` answers; a crashed runner's jobs are recovered; on PostgreSQL several `raed`s share one queue with leases and fencing; retries back off exponentially with jitter; idempotency keys make resubmitting safe. |
+| **Always know what happened** | Per-job CPU time, memory, wait and run time; every attempt in a history database; live Prometheus metrics and a Grafana dashboard; a web page showing every job's state. |
+
+Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (`after`).
+
+## Measured on this project
+
+| What | Result |
+|---|---|
+| Priority scheduling decision, 100,000 jobs waiting | 7,576× faster with an ordered tree than with a scan |
+| Work stealing vs. one shared queue (fork-join, 8 workers) | 2.7× faster |
+| PostgreSQL, 8 threads: pool of 8 connections vs. one shared | 2,361 vs. 316 queries/s |
+| Memory still held after freeing 64 MiB | 356 KiB (paged allocator) vs. 61–84 MiB (others, glibc) |
+| This crate's allocator as the global allocator | about equal to glibc at 8 workers |
+| A `Release` weakened to `Relaxed` in the lock-free queue | passed the stress test 3/3, caught at once by loom |
+| Idle `raed` holding one delayed job, CPU over 2 s | 2,050 ms before the polling fix, 60 ms after |
+
+## Honest limits
+
+- **At-least-once.** A job can run twice (its runner dies after the work, before recording it), so jobs should be safe to repeat.
+- **No HTTPS.** The token travels in plain text; put `raed` behind a TLS reverse proxy (Caddy, nginx) to expose it.
+- **Thread jobs can't be limited or killed** from outside; only process jobs get hard limits and cancellation.
+- **SQLite means one machine.** Recovery there checks process ids, which the OS eventually reuses.
+- **`raed` claims only as many jobs as it has workers**, so "running" is true; the price is about 1 ms of idle per job per worker.
 
 ## Layout
 

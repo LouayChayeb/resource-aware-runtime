@@ -224,12 +224,11 @@ fn jobs_can_be_cancelled_over_http_even_while_stopping() {
             .as_i64()
             .unwrap()
     };
-    // One worker, and the runner claims up to 2 jobs (workers * 2): the
-    // first runs, the second is claimed but waits in the pool's own queue
-    // (the database says "running" for both), the third stays queued.
+    // One worker: one job runs, the other two wait in the queue. "running"
+    // must mean running: never more running jobs than workers.
     let running = id(&post(addr, "/jobs", long).unwrap().1);
-    let waiting = id(&post(addr, "/jobs", long).unwrap().1);
     let queued = id(&post(addr, "/jobs", long).unwrap().1);
+    let also_queued = id(&post(addr, "/jobs", long).unwrap().1);
     let delete = |id: i64| request(addr, "DELETE", &format!("/jobs/{id}"), "").unwrap();
     let state = |id: i64| {
         let (_, body) = get(addr, &format!("/jobs/{id}")).unwrap();
@@ -237,31 +236,43 @@ fn jobs_can_be_cancelled_over_http_even_while_stopping() {
     };
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while state(running) != "running" || state(waiting) != "running" {
+    while state(running) != "running" {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(state(queued), "queued");
-
-    // Queued: cancelled at once.
-    let (status, body) = delete(queued);
-    assert_eq!(status, "HTTP/1.1 200 OK");
+    thread::sleep(Duration::from_millis(100)); // give the runner time to over-claim, if it would
+    let running_now = jobs(&service)
+        .iter()
+        .filter(|j| j.state == "running")
+        .count();
     assert_eq!(
-        serde_json::from_str::<JobView>(&body).unwrap().state,
-        "cancelled"
+        running_now, 1,
+        "one worker, so exactly one job may say running"
+    );
+    assert_eq!(
+        (state(queued), state(also_queued)),
+        ("queued".into(), "queued".into())
     );
 
-    // Without the cancels, this stop would wait 60 s for the two claimed jobs.
-    service.stop();
-    for claimed in [running, waiting] {
-        let (status, body) = delete(claimed);
-        assert_eq!(status, "HTTP/1.1 202 Accepted");
+    // Queued: cancelled at once.
+    for id in [queued, also_queued] {
+        let (status, body) = delete(id);
+        assert_eq!(status, "HTTP/1.1 200 OK");
         assert_eq!(
             serde_json::from_str::<JobView>(&body).unwrap().state,
-            "running"
+            "cancelled"
         );
     }
-    while state(running) != "cancelled" || state(waiting) != "cancelled" {
+
+    // Without the cancel, this stop would wait 30 s for the running job.
+    service.stop();
+    let (status, body) = delete(running);
+    assert_eq!(status, "HTTP/1.1 202 Accepted");
+    assert_eq!(
+        serde_json::from_str::<JobView>(&body).unwrap().state,
+        "running"
+    );
+    while state(running) != "cancelled" {
         assert!(Instant::now() < deadline, "never killed");
         thread::sleep(Duration::from_millis(10));
     }
@@ -273,10 +284,11 @@ fn jobs_can_be_cancelled_over_http_even_while_stopping() {
         "HTTP/1.1 400 Bad Request"
     );
 
-    // Cancelled jobs are counted as cancelled, not as failures.
+    // The killed job is counted as cancelled, not as a failure. (The two
+    // queued ones never ran, so they aren't "finished" runs at all.)
     let (_, metrics) = get(addr, "/metrics").unwrap();
     assert!(
-        metrics.contains("runtime_jobs_finished_total{outcome=\"cancelled\"} 2"),
+        metrics.contains("runtime_jobs_finished_total{outcome=\"cancelled\"} 1"),
         "{metrics}"
     );
     assert!(metrics.contains("runtime_jobs_finished_total{outcome=\"failed\"} 0"));
@@ -284,10 +296,10 @@ fn jobs_can_be_cancelled_over_http_even_while_stopping() {
     let stopped = Instant::now();
     let stats = service.wait().unwrap();
     let took = stopped.elapsed();
-    assert_eq!((stats.cancelled, stats.succeeded), (2, 0), "{stats:?}");
+    assert_eq!((stats.cancelled, stats.succeeded), (1, 0), "{stats:?}");
     assert!(
         took < Duration::from_secs(5),
-        "stopping took {took:?} after both jobs were cancelled: {stats:?}"
+        "stopping took {took:?} after the job was cancelled: {stats:?}"
     );
 }
 

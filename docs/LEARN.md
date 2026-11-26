@@ -191,5 +191,6 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Job dependencies as a graph (DAG)**: an edge table, a job is claimable only when every job it waits for is `done`. Where: `job_deps` (migration 5) and the `NOT EXISTS` in `claim`, test `a_job_runs_only_after_the_jobs_it_waits_for`.
 - [ ] **Why no cycles can form**: a job may only wait for jobs that already exist (smaller ids). Where: the existence check in `submit`, `src/service.rs`.
 - [ ] **Propagating failure through a chain**: a job waiting for a failed or cancelled one fails too, one link per claim. Where: `dependency_failed_sql` in `src/store/queue.rs`, test `a_job_waiting_for_a_failed_or_cancelled_job_fails_and_so_does_its_chain`.
+- [ ] **Honest status vs. throughput (prefetching)**: claiming more jobs than workers keeps them busier but makes waiting jobs show "running"; measured cost of claiming exactly: ~1 ms idle per job per worker. Where: `in_flight` in `Service::start`, the "exactly one job may say running" check in `jobs_can_be_cancelled_over_http_even_while_stopping`.
 - [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`
