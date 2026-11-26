@@ -362,3 +362,37 @@ fn only_the_owner_can_record_a_jobs_output() {
     assert!(owner.record_output(id, &out).unwrap());
     assert_eq!(other.output(id).unwrap(), Some(out));
 }
+
+#[test]
+fn jobs_can_be_listed_by_state_and_page_by_page() {
+    use runtime::ListFilter;
+    let Some(s) = schema() else { return };
+    let q = queue(&s, Duration::from_secs(30));
+    let ids: Vec<i64> = (0..6)
+        .map(|i| q.enqueue(&format!("job {i}"), &sh("true")).unwrap())
+        .collect();
+    let first = q.claim(1).unwrap();
+    q.complete(first[0].id, None).unwrap();
+    let page = |f: ListFilter| -> Vec<i64> { q.list(&f).unwrap().iter().map(|e| e.id).collect() };
+    assert_eq!(
+        page(ListFilter {
+            state: Some("done".into()),
+            ..Default::default()
+        }),
+        [ids[0]]
+    );
+    let newest = ListFilter {
+        limit: Some(2),
+        newest_first: true,
+        ..Default::default()
+    };
+    assert_eq!(page(newest.clone()), [ids[5], ids[4]]);
+    assert_eq!(
+        page(ListFilter {
+            after: Some(ids[4]),
+            ..newest
+        }),
+        [ids[3], ids[2]]
+    );
+    assert_eq!(page(ListFilter::default()), ids);
+}

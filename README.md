@@ -98,6 +98,8 @@ cargo run --release --bin raed          # web page and API on http://127.0.0.1:7
 curl --json '{"name":"hello","program":"echo","args":["hi"]}' localhost:7878/jobs
 curl --json '{"name":"capped","program":"sh","args":["-c","sleep 5"],"limits":{"timeout_ms":1000}}' localhost:7878/jobs
 curl localhost:7878/jobs                # every job with its state and attempts
+curl 'localhost:7878/jobs?state=failed&order=newest&limit=50'   # filter and page (next page: &after=<last id>)
+curl localhost:7878/jobs/counts         # jobs per state
 curl localhost:7878/jobs/1
 curl localhost:7878/jobs/1/output       # what its last attempt printed (stdout, stderr) and used
 curl -X DELETE localhost:7878/jobs/2   # cancel: 200 if it was queued, 202 if running (killed

@@ -127,7 +127,14 @@ pub trait JobQueue: Send + Sync {
     /// Number of jobs per state, sorted by state.
     fn counts(&self) -> StoreResult<Vec<(String, u64)>>;
     /// Every job, oldest first.
-    fn entries(&self) -> StoreResult<Vec<QueueEntry>>;
+    fn entries(&self) -> StoreResult<Vec<QueueEntry>> {
+        self.list(&ListFilter::default())
+    }
+    /// Jobs matching `filter`: one state, at most `limit`, oldest or newest
+    /// first, continuing after the id `after` (keyset paging: the next page
+    /// starts from the last id seen, so it stays fast and doesn't shift when
+    /// new jobs arrive).
+    fn list(&self, filter: &ListFilter) -> StoreResult<Vec<QueueEntry>>;
     /// One job, if it exists.
     fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>>;
     /// Cancels a job: a queued one at once, a running one by asking its
@@ -142,6 +149,17 @@ pub trait JobQueue: Send + Sync {
     /// What the job's last finished attempt printed and used; `None` if no
     /// attempt has finished yet (or there is no such job).
     fn output(&self, id: i64) -> StoreResult<Option<JobOutput>>;
+}
+
+/// Which jobs `JobQueue::list` returns. The default is every job, oldest
+/// first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListFilter {
+    pub state: Option<String>,
+    pub limit: Option<usize>,
+    pub newest_first: bool,
+    /// Only jobs past this id, in the chosen order.
+    pub after: Option<i64>,
 }
 
 /// What one attempt of a process job printed and used. Output is capped at
@@ -716,11 +734,26 @@ impl DurableQueue {
     }
 
     pub fn entries(&self) -> StoreResult<Vec<QueueEntry>> {
+        self.list(&ListFilter::default())
+    }
+
+    /// See `JobQueue::list`.
+    pub fn list(&self, f: &ListFilter) -> StoreResult<Vec<QueueEntry>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, name, state, attempts, last_error, run_after FROM jobs ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], |r| {
+        // The direction and the cursor's comparison are chosen from a fixed
+        // pair, never from user text, so formatting them in is safe.
+        let (order, cursor) = if f.newest_first {
+            ("DESC", "id < ?2")
+        } else {
+            ("ASC", "id > ?2")
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, name, state, attempts, last_error, run_after FROM jobs
+             WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR {cursor})
+             ORDER BY id {order} LIMIT ?3"
+        ))?;
+        let limit = f.limit.map_or(-1, |l| l as i64); // -1: no limit in SQLite
+        let rows = stmt.query_map(params![f.state, f.after, limit], |r| {
             Ok(QueueEntry {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -732,9 +765,17 @@ impl DurableQueue {
             })
         })?;
         let mut entries: Vec<QueueEntry> = rows.collect::<Result<_, _>>()?;
+        let (Some(lo), Some(hi)) = (
+            entries.iter().map(|e| e.id).min(),
+            entries.iter().map(|e| e.id).max(),
+        ) else {
+            return Ok(entries);
+        };
+        // Only the dependencies of the jobs on this page.
         let mut deps = {
-            let mut stmt = conn.prepare("SELECT job_id, dep_id FROM job_deps")?;
-            let pairs = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut stmt =
+                conn.prepare("SELECT job_id, dep_id FROM job_deps WHERE job_id BETWEEN ?1 AND ?2")?;
+            let pairs = stmt.query_map([lo, hi], |r| Ok((r.get(0)?, r.get(1)?)))?;
             group_deps(pairs.collect::<Result<Vec<_>, _>>()?)
         };
         for e in &mut entries {
@@ -769,8 +810,8 @@ impl JobQueue for DurableQueue {
     fn counts(&self) -> StoreResult<Vec<(String, u64)>> {
         DurableQueue::counts(self)
     }
-    fn entries(&self) -> StoreResult<Vec<QueueEntry>> {
-        DurableQueue::entries(self)
+    fn list(&self, filter: &ListFilter) -> StoreResult<Vec<QueueEntry>> {
+        DurableQueue::list(self, filter)
     }
     fn cancel(&self, id: i64) -> StoreResult<CancelOutcome> {
         DurableQueue::cancel(self, id)

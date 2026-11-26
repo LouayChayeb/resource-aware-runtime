@@ -704,3 +704,50 @@ fn a_jobs_output_shows_why_it_failed() {
     service.stop();
     service.wait().unwrap();
 }
+
+#[test]
+fn the_job_list_can_be_filtered_and_paged() {
+    let service = Service::start(config("list")).unwrap();
+    let addr = service.addr();
+    for i in 0..5 {
+        let body = format!(r#"{{"name":"job {i}","program":"true","delay_ms":60000}}"#);
+        post(addr, "/jobs", &body).unwrap();
+    }
+    let ids = |path: &str| -> Vec<i64> {
+        let (status, body) = get(addr, path).unwrap();
+        assert_eq!(status, "HTTP/1.1 200 OK", "{path}: {body}");
+        serde_json::from_str::<Vec<JobView>>(&body)
+            .unwrap()
+            .iter()
+            .map(|j| j.id)
+            .collect()
+    };
+    assert_eq!(ids("/jobs"), [1, 2, 3, 4, 5]);
+    assert_eq!(ids("/jobs?order=newest&limit=2"), [5, 4]);
+    assert_eq!(ids("/jobs?order=newest&limit=2&after=4"), [3, 2]);
+    assert_eq!(ids("/jobs?state=queued&limit=1"), [1]);
+    assert!(ids("/jobs?state=done").is_empty());
+
+    let (status, counts) = get(addr, "/jobs/counts").unwrap();
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&counts).unwrap(),
+        serde_json::json!({"queued": 5})
+    );
+    for bad in [
+        "/jobs?state=sleeping",
+        "/jobs?limit=0",
+        "/jobs?limit=5000",
+        "/jobs?order=up",
+        "/jobs?after=x",
+        "/jobs?colour=red",
+    ] {
+        assert_eq!(
+            get(addr, bad).unwrap().0,
+            "HTTP/1.1 400 Bad Request",
+            "{bad}"
+        );
+    }
+    service.stop();
+    service.wait().unwrap();
+}

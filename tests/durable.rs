@@ -580,3 +580,46 @@ fn only_the_owner_can_record_a_jobs_output() {
     assert!(q.record_output(b, &out).unwrap());
     assert_eq!(q.output(b).unwrap(), Some(out));
 }
+
+#[test]
+fn jobs_can_be_listed_by_state_and_page_by_page() {
+    use runtime::ListFilter;
+    let q = DurableQueue::open(temp_queue("list"), 3).unwrap();
+    let ids: Vec<i64> = (0..10)
+        .map(|i| q.enqueue(&format!("job {i}"), &sh("true")).unwrap())
+        .collect();
+    for job in q.claim(3).unwrap() {
+        q.complete(job.id, None).unwrap();
+    }
+    let page = |f: ListFilter| -> Vec<i64> { q.list(&f).unwrap().iter().map(|e| e.id).collect() };
+
+    let done = page(ListFilter {
+        state: Some("done".into()),
+        ..Default::default()
+    });
+    assert_eq!(done, ids[..3]);
+    let newest = ListFilter {
+        limit: Some(4),
+        newest_first: true,
+        ..Default::default()
+    };
+    let first = page(newest.clone());
+    assert_eq!(first, [ids[9], ids[8], ids[7], ids[6]]);
+    // The next page continues from the last id seen.
+    let second = page(ListFilter {
+        after: Some(*first.last().unwrap()),
+        ..newest
+    });
+    assert_eq!(second, [ids[5], ids[4], ids[3], ids[2]]);
+    let oldest = page(ListFilter {
+        limit: Some(3),
+        after: Some(ids[2]),
+        ..Default::default()
+    });
+    assert_eq!(oldest, [ids[3], ids[4], ids[5]]);
+    assert_eq!(
+        page(ListFilter::default()),
+        ids,
+        "no filter: every job, oldest first"
+    );
+}

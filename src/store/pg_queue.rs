@@ -27,8 +27,8 @@ use postgres::{Client, NoTls};
 
 use super::StoreResult;
 use super::queue::{
-    Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, JobOutput, JobQueue, ProcessSpec,
-    QueueEntry, dependency_failed_sql, group_deps,
+    Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, JobOutput, JobQueue, ListFilter,
+    ProcessSpec, QueueEntry, dependency_failed_sql, group_deps,
 };
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
@@ -348,15 +348,31 @@ impl JobQueue for PgQueue {
         Some(self.lease / 3)
     }
 
-    fn entries(&self) -> StoreResult<Vec<QueueEntry>> {
+    fn list(&self, f: &ListFilter) -> StoreResult<Vec<QueueEntry>> {
         let mut client = self.client.lock().unwrap();
+        // Direction and comparison come from a fixed pair, not user text.
+        let (order, cursor) = if f.newest_first {
+            ("DESC", "id < $2")
+        } else {
+            ("ASC", "id > $2")
+        };
+        let limit: Option<i64> = f.limit.map(|l| l as i64); // NULL: no limit
         let rows = client.query(
-            "SELECT id, name, state, attempts, last_error,
-                    (extract(epoch FROM run_after) * 1000)::bigint
-               FROM queue_jobs ORDER BY id",
-            &[],
+            &format!(
+                "SELECT id, name, state, attempts, last_error,
+                        (extract(epoch FROM run_after) * 1000)::bigint
+                   FROM queue_jobs
+                  WHERE ($1::text IS NULL OR state = $1) AND ($2::bigint IS NULL OR {cursor})
+                  ORDER BY id {order} LIMIT $3"
+            ),
+            &[&f.state, &f.after, &limit],
         )?;
-        let pairs = client.query("SELECT job_id, dep_id FROM job_deps", &[])?;
+        let ids: Vec<i64> = rows.iter().map(|r| r.get(0)).collect();
+        // Only the dependencies of the jobs on this page.
+        let pairs = client.query(
+            "SELECT job_id, dep_id FROM job_deps WHERE job_id = ANY($1)",
+            &[&ids],
+        )?;
         let mut deps = group_deps(pairs.iter().map(|r| (r.get(0), r.get(1))));
         Ok(rows
             .iter()

@@ -17,6 +17,7 @@
 //! already running finish and are recorded, then everything exits. Jobs still
 //! queued stay in the queue for the next start.
 
+use std::collections::BTreeMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,7 +34,8 @@ use crate::measure::http::{HttpServer, Request, Response, metrics_route};
 use crate::store::pg_queue::PgQueue;
 use crate::store::postgres::PgStore;
 use crate::store::queue::{
-    Backoff, CancelOutcome, DurableQueue, EnqueueOptions, JobQueue, ProcessSpec, QueueEntry,
+    Backoff, CancelOutcome, DurableQueue, EnqueueOptions, JobQueue, ListFilter, ProcessSpec,
+    QueueEntry,
 };
 use crate::store::runner::{RunnerStats, serve_queue};
 use crate::store::sqlite::SqliteStore;
@@ -345,7 +347,8 @@ fn route(
     stop: &AtomicBool,
 ) -> Response {
     let stopping = stop.load(Ordering::SeqCst);
-    let path = req.path.as_str();
+    // "/jobs?state=failed&limit=50" -> path "/jobs", query "state=failed&limit=50"
+    let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
     let result: StoreResult<Response> = match (req.method.as_str(), path) {
         ("GET", "/") => Ok(Response::html(200, UI)),
         ("GET", "/metrics") => Ok(metrics_route(req, metrics)),
@@ -363,9 +366,10 @@ fn route(
             "send the job as JSON (Content-Type: application/json)\n",
         )),
         ("POST", "/jobs") => submit(req, queue),
-        ("GET", "/jobs") => queue
-            .entries()
-            .map(|e| Response::json(200, &e.into_iter().map(JobView::from).collect::<Vec<_>>())),
+        ("GET", "/jobs") => list_jobs(query, queue),
+        ("GET", "/jobs/counts") => queue.counts().map(|counts| {
+            Response::json(200, &counts.into_iter().collect::<BTreeMap<String, u64>>())
+        }),
         // What the last finished attempt printed and used. Separate from the
         // job itself: output can be 128 KiB, the job list shouldn't be.
         ("GET", _) if path.starts_with("/jobs/") && path.ends_with("/output") => {
@@ -391,6 +395,57 @@ fn route(
         _ => Ok(Response::text(405, "method not allowed\n")),
     };
     result.unwrap_or_else(|e| Response::text(500, format!("{e}\n")))
+}
+
+/// Largest page `GET /jobs?limit=` returns.
+const MAX_PAGE: usize = 1000;
+const STATES: [&str; 5] = ["queued", "running", "done", "failed", "cancelled"];
+
+/// `GET /jobs[?state=S&limit=N&order=oldest|newest&after=ID]`. No parameters:
+/// every job, oldest first. Unknown or invalid parameters are refused.
+fn list_jobs(query: &str, queue: &dyn JobQueue) -> StoreResult<Response> {
+    let mut filter = ListFilter::default();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let ok = match key {
+            "state" if STATES.contains(&value) => {
+                filter.state = Some(value.to_string());
+                true
+            }
+            "limit" => match value.parse::<usize>() {
+                Ok(n) if (1..=MAX_PAGE).contains(&n) => {
+                    filter.limit = Some(n);
+                    true
+                }
+                _ => false,
+            },
+            "order" if value == "oldest" || value == "newest" => {
+                filter.newest_first = value == "newest";
+                true
+            }
+            "after" => value
+                .parse::<i64>()
+                .map(|id| filter.after = Some(id))
+                .is_ok(),
+            _ => false,
+        };
+        if !ok {
+            return Ok(Response::text(
+                400,
+                format!(
+                    "bad parameter {pair:?}: use state=<{}>, limit=1..{MAX_PAGE}, \
+                     order=oldest|newest, after=<job id>\n",
+                    STATES.join("|")
+                ),
+            ));
+        }
+    }
+    let jobs: Vec<JobView> = queue
+        .list(&filter)?
+        .into_iter()
+        .map(JobView::from)
+        .collect();
+    Ok(Response::json(200, &jobs))
 }
 
 /// `GET /jobs/{id}/output`: 200 with stdout, stderr and what the last

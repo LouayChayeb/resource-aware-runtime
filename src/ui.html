@@ -183,7 +183,9 @@
 const $ = (id) => document.getElementById(id);
 const STATES = ["all", "queued", "running", "done", "failed", "cancelled"];
 let filter = "all";
-let jobs = [];
+let jobs = [];          // the newest jobs (up to PAGE), in the selected state
+let totals = {};        // jobs per state, over the whole queue
+const PAGE = 200;
 let lastJobsText = "";   // redraw only when something changed, so clicks and focus survive
 
 // The API token, if this raed uses one. Kept in this browser only.
@@ -227,20 +229,20 @@ function el(tag, props = {}, ...children) {
 }
 
 function renderFilters() {
-  const counts = {};
-  for (const j of jobs) counts[j.state] = (counts[j.state] || 0) + 1;
+  const all = Object.values(totals).reduce((a, b) => a + b, 0);
   const bar = $("filters");
   bar.replaceChildren(...STATES.map((s) => {
-    const n = s === "all" ? jobs.length : (counts[s] || 0);
+    const n = s === "all" ? all : (totals[s] || 0);
     const b = el("button", { type: "button", className: "chip" + (s === filter ? " on" : "") }, `${s} ${n}`);
     b.setAttribute("aria-pressed", s === filter);
-    b.onclick = () => { filter = s; render(); };
+    b.onclick = () => { filter = s; lastJobsText = ""; refresh(); };
     return b;
   }));
 }
 
 function renderRows() {
-  const shown = jobs.filter((j) => filter === "all" || j.state === filter).slice().reverse();
+  // The server already filtered by state and sent the newest first.
+  const shown = jobs;
   const body = $("rows");
   if (!shown.length) {
     body.replaceChildren(el("tr", {}, el("td", { colSpan: 6, className: "empty" },
@@ -272,7 +274,7 @@ function renderRows() {
 function note(j) {
   const waiting = (j.after || []).filter((id) => {
     const dep = jobs.find((x) => x.id === id);
-    return !dep || dep.state !== "done";
+    return dep && dep.state !== "done"; // older than this page: not shown
   });
   if (j.state === "queued" && waiting.length) {
     return "waits for " + waiting.map((id) => "#" + id).join(", ");
@@ -314,16 +316,22 @@ function setHealth(kind, label) {
 
 async function refresh() {
   try {
-    const [jr, hr, mr] = await Promise.all([
-      fetch("/jobs", { headers: withToken() }), fetch("/health"), fetch("/metrics"),
+    const query = `/jobs?order=newest&limit=${PAGE}` + (filter === "all" ? "" : `&state=${filter}`);
+    const [jr, cr, hr, mr] = await Promise.all([
+      fetch(query, { headers: withToken() }), fetch("/jobs/counts", { headers: withToken() }),
+      fetch("/health"), fetch("/metrics"),
     ]);
+    if (cr.ok) totals = await cr.json();
     if (jr.status === 401) { askForToken(); return; }
     if (!jr.ok) throw new Error("GET /jobs: " + jr.status);
     $("tokenform").hidden = true;
-    const jobsText = await jr.text();
-    const changed = jobsText !== lastJobsText;
-    lastJobsText = jobsText;
-    jobs = JSON.parse(jobsText);
+    // Redraw when the shown jobs or the totals changed (jobs outside the
+    // shown page can change the totals alone).
+    const jobsJson = await jr.text();
+    const seen = jobsJson + JSON.stringify(totals);
+    const changed = seen !== lastJobsText;
+    lastJobsText = seen;
+    jobs = JSON.parse(jobsJson);
     setHealth(hr.ok ? "ok" : "stopping", hr.ok ? "running" : "shutting down");
     const m = await mr.text();
     const show = (id, v) => { $(id).textContent = v == null ? "–" : String(v); };
