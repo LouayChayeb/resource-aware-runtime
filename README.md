@@ -119,6 +119,9 @@ needs `raed`'s permission first (a CORS preflight), which it never gives.
 `--retry-backoff-ms` changes the start), each with jitter so jobs that failed together don't all
 come back at once.
 
+**Cleanup.** Finished jobs are deleted 7 days after they finish (`--retention-days N`, 0 keeps them),
+except a job something still waiting depends on. A deleted job's idempotency key is free again.
+
 **In order.** `"after": [3, 4]` starts a job only once jobs 3 and 4 are `done`. If one of them fails
 or is cancelled, the job fails too ("job 3 it depends on did not succeed"), and so does anything
 waiting for it. A job can only wait for jobs that already exist, so there can be no cycles.

@@ -195,5 +195,9 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Keeping the evidence**: a failure message ("exited with code 3") says *that* a job failed; its stderr says *why*. Store the last attempt's output, fenced like `complete`, and serve it separately from the list. Where: `record_output`/`output` in both queue files, `job_output` in `src/service.rs`, test `a_jobs_output_shows_why_it_failed`.
 - [ ] **Keyset pagination vs. OFFSET**: "the next 50 after id 1234" stays fast and stable as rows are added; "skip 5,000, take 50" scans what it skips and shifts when new rows arrive. Where: `ListFilter` and `list` in both queue files, test `jobs_can_be_listed_by_state_and_page_by_page`.
 - [ ] **Query strings and strict parameter parsing**: split the path at `?`, accept only known parameters, refuse the rest with 400. Where: `list_jobs` in `src/service.rs`, test `the_job_list_can_be_filtered_and_paged`.
+- [ ] **Data retention**: a service that keeps everything forever eventually fills its disk; delete by age, but never what live work still needs. Where: `purge_finished` in both queue files, test `old_finished_jobs_are_deleted_but_not_those_a_waiting_job_needs`.
+- [ ] **Database triggers**: let the database stamp `finished_at` on every path into a final state, instead of remembering it in each code path. Where: migration 7 in both queue files.
+- [ ] **Data-modifying CTEs and when foreign keys are checked**: delete rows from two tables in one PostgreSQL statement. Where: `purge_finished` in `src/store/pg_queue.rs`.
+- [ ] **Background maintenance threads**: a janitor that stops with the service. Where: `janitor` in `src/service.rs`, test `finished_jobs_are_deleted_after_the_retention_period`.
 - [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`

@@ -396,3 +396,39 @@ fn jobs_can_be_listed_by_state_and_page_by_page() {
     );
     assert_eq!(page(ListFilter::default()), ids);
 }
+
+#[test]
+fn old_finished_jobs_are_deleted_but_not_those_a_waiting_job_needs() {
+    use runtime::EnqueueOptions;
+    let Some(s) = schema() else { return };
+    let q = PgQueue::connect(&database_url(), &s.0, Duration::from_secs(30), 1).unwrap();
+    let done = q.enqueue("done", &sh("true")).unwrap();
+    let failed = q.enqueue("failed", &sh("exit 1")).unwrap();
+    let deps = vec![failed];
+    let waiting = q
+        .enqueue_with(
+            "after failed",
+            &sh("true"),
+            EnqueueOptions {
+                after: &deps,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+    let claimed: Vec<i64> = q.claim(2).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(claimed, [done, failed]);
+    q.complete(done, None).unwrap();
+    q.complete(failed, Some("exit 1")).unwrap();
+
+    let ids = || -> Vec<i64> { q.entries().unwrap().iter().map(|e| e.id).collect() };
+    assert_eq!(q.purge_finished(Duration::from_secs(3600)).unwrap(), 0);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(q.purge_finished(Duration::from_millis(10)).unwrap(), 1);
+    assert_eq!(ids(), [failed, waiting]);
+
+    q.claim(1).unwrap(); // fails the waiting job
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(q.purge_finished(Duration::from_millis(10)).unwrap(), 2);
+    assert!(ids().is_empty());
+}

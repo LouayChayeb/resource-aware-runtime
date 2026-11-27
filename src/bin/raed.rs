@@ -8,6 +8,8 @@
 //!                                            can share one queue
 //!         [--retry-backoff-ms MS]            wait before the first retry (default 1000),
 //!                                            doubling after each failure, at most 5 min
+//!         [--retention-days N]               delete jobs N days after they finish
+//!                                            (default 7; 0 keeps them forever)
 //!         [--token TOKEN]                    require `Authorization: Bearer TOKEN` on /jobs
 //!                                            (or set RAE_TOKEN, which `ps` can't show)
 //!
@@ -68,6 +70,12 @@ fn main() {
         retry_backoff: Duration::from_millis(
             option("--retry-backoff-ms").map_or(1000, |ms| ms.parse().expect("--retry-backoff-ms")),
         ),
+        retention: match option("--retention-days")
+            .map_or(7, |d| d.parse().expect("--retention-days"))
+        {
+            0 => None,
+            days => Some(Duration::from_secs(days * 24 * 3600)),
+        },
         // Prefer the environment: every user on the machine can read another
         // process's command line, not its environment.
         token: std::env::var("RAE_TOKEN")

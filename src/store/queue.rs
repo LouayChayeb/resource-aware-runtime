@@ -149,6 +149,10 @@ pub trait JobQueue: Send + Sync {
     /// What the job's last finished attempt printed and used; `None` if no
     /// attempt has finished yet (or there is no such job).
     fn output(&self, id: i64) -> StoreResult<Option<JobOutput>>;
+    /// Deletes jobs that finished more than `older_than` ago, except those a
+    /// waiting or running job still depends on. Returns how many. Their
+    /// idempotency keys become free again.
+    fn purge_finished(&self, older_than: Duration) -> StoreResult<usize>;
 }
 
 /// Which jobs `JobQueue::list` returns. The default is every job, oldest
@@ -329,7 +333,29 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE jobs ADD COLUMN ran_ms INTEGER;
     ALTER TABLE jobs ADD COLUMN cpu_ms INTEGER;
     ALTER TABLE jobs ADD COLUMN max_rss_bytes INTEGER;",
+    // 7: when a job finished (Unix ms), for retention. A trigger sets it on
+    // every path into a final state, so no code path can forget it. Jobs
+    // already finished count as finished now: they get the full retention.
+    "ALTER TABLE jobs ADD COLUMN finished_at INTEGER;
+    UPDATE jobs SET finished_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+     WHERE state IN ('done', 'failed', 'cancelled');
+    CREATE INDEX jobs_by_finish ON jobs(finished_at);
+    CREATE TRIGGER jobs_finished_at AFTER UPDATE OF state ON jobs
+    WHEN NEW.state IN ('done', 'failed', 'cancelled') AND OLD.state IS NOT NEW.state
+    BEGIN
+        UPDATE jobs SET finished_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+         WHERE id = NEW.id;
+    END;",
 ];
+
+/// Finished jobs that may be deleted: finished before the cutoff, and not
+/// needed by a job still waiting or running (deleting a failed job its
+/// dependent waits on would let the dependent run).
+const PURGEABLE: &str = "
+    SELECT id FROM jobs j
+     WHERE j.state IN ('done', 'failed', 'cancelled') AND j.finished_at < ?1
+       AND NOT EXISTS (SELECT 1 FROM job_deps d JOIN jobs w ON w.id = d.job_id
+                        WHERE d.dep_id = j.id AND w.state IN ('queued', 'running'))";
 
 /// SQL that fails every queued job waiting for a job that ended `failed` or
 /// `cancelled`, naming the first such job. The same on both backends except
@@ -812,6 +838,25 @@ impl JobQueue for DurableQueue {
     }
     fn list(&self, filter: &ListFilter) -> StoreResult<Vec<QueueEntry>> {
         DurableQueue::list(self, filter)
+    }
+    fn purge_finished(&self, older_than: Duration) -> StoreResult<usize> {
+        let cutoff = now_ms() - older_than.as_millis() as i64;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids: Vec<i64> = {
+            let mut stmt = tx.prepare(PURGEABLE)?;
+            let rows = stmt.query_map([cutoff], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for id in &ids {
+            tx.execute(
+                "DELETE FROM job_deps WHERE job_id = ?1 OR dep_id = ?1",
+                [id],
+            )?;
+            tx.execute("DELETE FROM jobs WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(ids.len())
     }
     fn cancel(&self, id: i64) -> StoreResult<CancelOutcome> {
         DurableQueue::cancel(self, id)

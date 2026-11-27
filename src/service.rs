@@ -70,6 +70,9 @@ pub struct ServiceConfig {
     /// Wait before the first retry; it doubles with each failure (with
     /// jitter, at most 5 minutes). Zero: retry at once.
     pub retry_backoff: Duration,
+    /// Delete finished jobs this long after they finished (except ones a
+    /// waiting job still depends on). `None`: keep them forever.
+    pub retention: Option<Duration>,
     /// With a token, every `/jobs` request must send `Authorization: Bearer
     /// <token>`. Without one, raed only answers requests addressed to this
     /// machine (`Host: localhost`, `127.0.0.1` or `[::1]`) and refuses to
@@ -165,6 +168,24 @@ pub struct Service {
     http: Option<HttpServer>,
     stop: Arc<AtomicBool>,
     runner: Option<JoinHandle<StoreResult<RunnerStats>>>,
+    janitor: Option<JoinHandle<()>>,
+}
+
+/// Deletes old finished jobs now and then until `stop` is set: every half
+/// retention period, but at least every minute and at most every 10 ms.
+fn janitor(queue: Arc<dyn JobQueue>, retention: Duration, stop: Arc<AtomicBool>) {
+    let every = (retention / 2).clamp(Duration::from_millis(10), Duration::from_secs(60));
+    let mut last = std::time::Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        if last.elapsed() >= every {
+            if let Err(e) = queue.purge_finished(retention) {
+                eprintln!("raed: could not delete old jobs: {e}");
+            }
+            last = std::time::Instant::now();
+        }
+        // Short naps, so a stop isn't held up by a long wait.
+        thread::sleep(Duration::from_millis(10).min(every));
+    }
 }
 
 impl Service {
@@ -223,6 +244,18 @@ impl Service {
                 })?
         };
 
+        let janitor = match config.retention {
+            Some(retention) => {
+                let (queue, stop) = (Arc::clone(&queue), Arc::clone(&stop));
+                Some(
+                    thread::Builder::new()
+                        .name("janitor".into())
+                        .spawn(move || janitor(queue, retention, stop))?,
+                )
+            }
+            None => None,
+        };
+
         let http = {
             let stop = Arc::clone(&stop);
             let token = config.token.clone();
@@ -238,6 +271,7 @@ impl Service {
             http: Some(http),
             stop,
             runner: Some(runner),
+            janitor,
         })
     }
 
@@ -258,6 +292,9 @@ impl Service {
             .unwrap()
             .join()
             .map_err(|_| "runner thread panicked")??;
+        if let Some(janitor) = self.janitor.take() {
+            janitor.join().map_err(|_| "janitor thread panicked")?;
+        }
         self.http.take(); // stops the HTTP server
         Ok(stats)
     }

@@ -80,6 +80,20 @@ const MIGRATIONS: &[&str] = &[
          ADD COLUMN ran_ms BIGINT,
          ADD COLUMN cpu_ms BIGINT,
          ADD COLUMN max_rss_bytes BIGINT;",
+    // 7: when a job finished, for retention, set by a trigger on every path
+    // into a final state. Jobs already finished count as finished now.
+    "ALTER TABLE queue_jobs ADD COLUMN finished_at TIMESTAMPTZ;
+    UPDATE queue_jobs SET finished_at = now() WHERE state IN ('done', 'failed', 'cancelled');
+    CREATE INDEX queue_jobs_by_finish ON queue_jobs(finished_at);
+    CREATE FUNCTION queue_jobs_mark_finished() RETURNS trigger AS $$
+    BEGIN
+        NEW.finished_at := now();
+        RETURN NEW;
+    END $$ LANGUAGE plpgsql;
+    CREATE TRIGGER queue_jobs_finished BEFORE UPDATE OF state ON queue_jobs
+    FOR EACH ROW
+    WHEN (NEW.state IN ('done', 'failed', 'cancelled') AND OLD.state IS DISTINCT FROM NEW.state)
+    EXECUTE FUNCTION queue_jobs_mark_finished();",
 ];
 
 pub struct PgQueue {
@@ -463,6 +477,27 @@ impl JobQueue for PgQueue {
             cpu_ms: r.get::<_, Option<i64>>(3).unwrap_or(0),
             max_rss_bytes: r.get::<_, Option<i64>>(4).unwrap_or(0),
         }))
+    }
+
+    /// One statement: the jobs to delete, their dependency rows, then the
+    /// jobs. Foreign keys are checked at the end of the statement, after
+    /// both deletes.
+    fn purge_finished(&self, older_than: Duration) -> StoreResult<usize> {
+        let deleted = self.client.lock().unwrap().execute(
+            "WITH old AS (
+                 SELECT id FROM queue_jobs j
+                  WHERE j.state IN ('done', 'failed', 'cancelled')
+                    AND j.finished_at < now() - make_interval(secs => $1)
+                    AND NOT EXISTS (SELECT 1 FROM job_deps d JOIN queue_jobs w ON w.id = d.job_id
+                                     WHERE d.dep_id = j.id AND w.state IN ('queued', 'running'))
+             ), deps AS (
+                 DELETE FROM job_deps
+                  WHERE job_id IN (SELECT id FROM old) OR dep_id IN (SELECT id FROM old)
+             )
+             DELETE FROM queue_jobs WHERE id IN (SELECT id FROM old)",
+            &[&older_than.as_secs_f64()],
+        )?;
+        Ok(deleted as usize)
     }
 
     fn counts(&self) -> StoreResult<Vec<(String, u64)>> {

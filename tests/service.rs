@@ -22,6 +22,7 @@ fn config(name: &str) -> ServiceConfig {
         max_attempts: 2,
         token: None,
         retry_backoff: Duration::ZERO,
+        retention: None,
     }
 }
 
@@ -171,6 +172,7 @@ fn two_services_share_one_postgres_queue() {
         max_attempts: 2,
         token: None,
         retry_backoff: Duration::ZERO,
+        retention: None,
     };
     let a = match Service::start(pg("127.0.0.1:0")) {
         Ok(s) => s,
@@ -747,6 +749,34 @@ fn the_job_list_can_be_filtered_and_paged() {
             "HTTP/1.1 400 Bad Request",
             "{bad}"
         );
+    }
+    service.stop();
+    service.wait().unwrap();
+}
+
+#[test]
+fn finished_jobs_are_deleted_after_the_retention_period() {
+    let cfg = ServiceConfig {
+        retention: Some(Duration::from_millis(100)),
+        ..config("retention")
+    };
+    let service = Service::start(cfg).unwrap();
+    let addr = service.addr();
+    post(addr, "/jobs", r#"{"name":"quick","program":"true"}"#).unwrap();
+    post(
+        addr,
+        "/jobs",
+        r#"{"name":"later","program":"true","delay_ms":600000}"#,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let names: Vec<String> = jobs(&service).into_iter().map(|j| j.name).collect();
+        if names == ["later"] {
+            break; // "quick" ran, finished, and was deleted; "later" waits
+        }
+        assert!(Instant::now() < deadline, "{names:?}");
+        thread::sleep(Duration::from_millis(20));
     }
     service.stop();
     service.wait().unwrap();

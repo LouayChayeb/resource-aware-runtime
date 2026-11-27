@@ -623,3 +623,57 @@ fn jobs_can_be_listed_by_state_and_page_by_page() {
         "no filter: every job, oldest first"
     );
 }
+
+#[test]
+fn old_finished_jobs_are_deleted_but_not_those_a_waiting_job_needs() {
+    use runtime::EnqueueOptions;
+    use std::time::Duration;
+    let q = DurableQueue::open(temp_queue("purge"), 1).unwrap();
+    let done = q.enqueue("done", &sh("true")).unwrap();
+    let failed = q.enqueue("failed", &sh("exit 1")).unwrap();
+    let deps = [failed];
+    let waiting = q
+        .enqueue_with(
+            "after failed",
+            &sh("true"),
+            EnqueueOptions {
+                after: &deps,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+    let queued = q.enqueue("still queued", &sh("true")).unwrap();
+    let claimed: Vec<i64> = q.claim(2).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(claimed, [done, failed]);
+    q.complete(done, None).unwrap();
+    q.complete(failed, Some("exit 1")).unwrap(); // one attempt: failed
+
+    let ids = || -> Vec<i64> { q.entries().unwrap().iter().map(|e| e.id).collect() };
+    assert_eq!(
+        q.purge_finished(Duration::from_secs(3600)).unwrap(),
+        0,
+        "nothing that old"
+    );
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(q.purge_finished(Duration::from_millis(5)).unwrap(), 1);
+    assert_eq!(
+        ids(),
+        [failed, waiting, queued],
+        "failed is kept: a queued job waits on it"
+    );
+
+    // This claim first fails the waiting job (its dependency failed), then
+    // hands out the one job left that can run.
+    let next: Vec<i64> = q.claim(1).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(next, [queued]);
+    assert_eq!(
+        JobQueue::entry(&q, waiting).unwrap().unwrap().state,
+        "failed"
+    );
+    q.complete(queued, None).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    // Now nothing waits on anything: all three finished jobs go.
+    assert_eq!(q.purge_finished(Duration::from_millis(5)).unwrap(), 3);
+    assert!(ids().is_empty(), "{:?}", ids());
+}
