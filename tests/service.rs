@@ -781,3 +781,29 @@ fn finished_jobs_are_deleted_after_the_retention_period() {
     service.stop();
     service.wait().unwrap();
 }
+
+#[test]
+fn jobs_can_be_submitted_with_a_priority() {
+    let service = Service::start(config("prio")).unwrap();
+    let addr = service.addr();
+    let body = r#"{"name":"urgent","program":"true","priority":"high","delay_ms":600000}"#;
+    assert_eq!(post(addr, "/jobs", body).unwrap().0, "HTTP/1.1 201 Created");
+    post(
+        addr,
+        "/jobs",
+        r#"{"name":"plain","program":"true","delay_ms":600000}"#,
+    )
+    .unwrap();
+    let all = jobs(&service);
+    assert_eq!(
+        all.iter().map(|j| j.priority.as_str()).collect::<Vec<_>>(),
+        ["high", "normal"]
+    );
+    let bad = r#"{"name":"x","program":"true","priority":"urgent"}"#;
+    assert_eq!(
+        post(addr, "/jobs", bad).unwrap().0,
+        "HTTP/1.1 400 Bad Request"
+    );
+    service.stop();
+    service.wait().unwrap();
+}

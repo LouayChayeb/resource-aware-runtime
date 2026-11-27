@@ -432,3 +432,26 @@ fn old_finished_jobs_are_deleted_but_not_those_a_waiting_job_needs() {
     assert_eq!(q.purge_finished(Duration::from_millis(10)).unwrap(), 2);
     assert!(ids().is_empty());
 }
+
+#[test]
+fn higher_priorities_are_claimed_first() {
+    use runtime::{EnqueueOptions, Priority};
+    let Some(s) = schema() else { return };
+    let q = queue(&s, Duration::from_secs(30));
+    let with = |p| EnqueueOptions {
+        priority: p,
+        ..Default::default()
+    };
+    let normal = q.enqueue("normal", &sh("true")).unwrap();
+    let low = q
+        .enqueue_with("low", &sh("true"), with(Priority::Low))
+        .unwrap()
+        .id;
+    let high = q
+        .enqueue_with("high", &sh("true"), with(Priority::High))
+        .unwrap()
+        .id;
+    let order: Vec<i64> = (0..3).map(|_| q.claim(1).unwrap()[0].id).collect();
+    assert_eq!(order, [high, normal, low]);
+    assert_eq!(q.entry(low).unwrap().unwrap().priority, Priority::Low);
+}

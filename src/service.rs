@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::exec::job::Priority;
 use crate::exec::pool::{MetricsHandle, WorkerPool};
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
@@ -100,6 +101,10 @@ pub struct SubmitJob {
     /// Ids of jobs that must end `done` first.
     #[serde(default)]
     pub after: Vec<i64>,
+    /// "low", "normal" (the default) or "high": higher priorities get an
+    /// earlier turn (see `PRIORITY_STEP_MS`).
+    #[serde(default)]
+    pub priority: Option<String>,
 }
 
 /// Longest delay accepted: 30 days.
@@ -148,6 +153,9 @@ pub struct JobView {
     /// Jobs this one waits for.
     #[serde(default)]
     pub after: Vec<i64>,
+    /// "low", "normal" or "high".
+    #[serde(default)]
+    pub priority: String,
 }
 
 impl From<QueueEntry> for JobView {
@@ -160,6 +168,7 @@ impl From<QueueEntry> for JobView {
             last_error: e.last_error,
             run_after_ms: e.run_after_ms,
             after: e.after,
+            priority: priority_name(e.priority).to_string(),
         }
     }
 }
@@ -434,6 +443,14 @@ fn route(
     result.unwrap_or_else(|e| Response::text(500, format!("{e}\n")))
 }
 
+fn priority_name(p: Priority) -> &'static str {
+    match p {
+        Priority::Low => "low",
+        Priority::Normal => "normal",
+        Priority::High => "high",
+    }
+}
+
 /// Largest page `GET /jobs?limit=` returns.
 const MAX_PAGE: usize = 1000;
 const STATES: [&str; 5] = ["queued", "running", "done", "failed", "cancelled"];
@@ -528,6 +545,17 @@ fn submit(req: &Request, queue: &dyn JobQueue) -> StoreResult<Response> {
             format!("delay_ms must be at most {MAX_DELAY_MS} (30 days)\n"),
         ));
     }
+    let priority = match job.priority.as_deref() {
+        None | Some("normal") => Priority::Normal,
+        Some("low") => Priority::Low,
+        Some("high") => Priority::High,
+        Some(other) => {
+            return Ok(Response::text(
+                400,
+                format!("priority must be low, normal or high, not {other:?}\n"),
+            ));
+        }
+    };
     if job.after.len() > MAX_DEPENDENCIES {
         return Ok(Response::text(
             400,
@@ -558,6 +586,7 @@ fn submit(req: &Request, queue: &dyn JobQueue) -> StoreResult<Response> {
         key,
         delay: job.delay_ms.map(Duration::from_millis),
         after: &after,
+        priority,
     };
     let done = queue.enqueue_with(&job.name, &spec, options)?;
     #[derive(Serialize)]

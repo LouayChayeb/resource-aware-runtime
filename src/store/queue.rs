@@ -36,6 +36,7 @@ use std::time::Duration;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::StoreResult;
+use crate::exec::job::Priority;
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
 
@@ -242,6 +243,7 @@ pub struct QueueEntry {
     pub run_after_ms: Option<i64>,
     /// Jobs this one waits for, oldest first.
     pub after: Vec<i64>,
+    pub priority: Priority,
 }
 
 /// Extra choices when submitting a job.
@@ -255,6 +257,8 @@ pub struct EnqueueOptions<'a> {
     /// of them fails or is cancelled, this job fails too. They must exist:
     /// a job can only wait for older jobs, so there can be no cycles.
     pub after: &'a [i64],
+    /// Earlier turn for higher priorities; see `PRIORITY_STEP_MS`.
+    pub priority: Priority,
 }
 
 /// Milliseconds since the Unix epoch, on this machine's clock.
@@ -346,7 +350,29 @@ const MIGRATIONS: &[&str] = &[
         UPDATE jobs SET finished_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
          WHERE id = NEW.id;
     END;",
+    // 8: priorities. Jobs are claimed in order of queued_ms - priority * 30 s
+    // (see PRIORITY_STEP_MS). Jobs from before this migration get 0: they
+    // keep their place, ahead of everything new.
+    "ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE jobs ADD COLUMN queued_ms INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX jobs_by_turn ON jobs(state, (queued_ms - priority * 30000), id);",
 ];
+
+/// How much head start one priority level gives: a high-priority job is
+/// claimed before normal ones submitted up to 30 s earlier, and before low
+/// ones submitted up to 60 s earlier. Because the order is a fixed key
+/// (submit time minus a head start), a low-priority job is never starved:
+/// anything submitted long enough after it sorts behind it. The SQL in both
+/// queues writes this number out as 30000.
+pub const PRIORITY_STEP_MS: i64 = 30_000;
+
+pub(crate) fn priority_from_i64(v: i64) -> Priority {
+    match v {
+        0 => Priority::Low,
+        2 => Priority::High,
+        _ => Priority::Normal,
+    }
+}
 
 /// Finished jobs that may be deleted: finished before the cutoff, and not
 /// needed by a job still waiting or running (deleting a failed job its
@@ -515,7 +541,12 @@ impl DurableQueue {
         spec: &ProcessSpec,
         options: EnqueueOptions,
     ) -> StoreResult<Enqueued> {
-        let EnqueueOptions { key, delay, after } = options;
+        let EnqueueOptions {
+            key,
+            delay,
+            after,
+            priority,
+        } = options;
         let run_after = delay.map(|d| now_ms() + d.as_millis() as i64);
         let args: String = spec
             .args
@@ -531,8 +562,9 @@ impl DurableQueue {
         // and returns no row, instead of failing.
         let inserted = tx.query_row(
             "INSERT INTO jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                               cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key, run_after)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                               cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key, run_after,
+                               priority, queued_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT (idem_key) DO NOTHING
              RETURNING id",
             params![
@@ -547,6 +579,8 @@ impl DurableQueue {
                 opt_u64(l.cgroup.max_pids),
                 key,
                 run_after,
+                priority as i64,
+                now_ms(),
             ],
             |r| r.get::<_, i64>(0),
         );
@@ -595,7 +629,7 @@ impl DurableQueue {
                                 AND NOT EXISTS (SELECT 1 FROM job_deps d
                                                 JOIN jobs p ON p.id = d.dep_id
                                                 WHERE d.job_id = jobs.id AND p.state <> 'done')
-                              ORDER BY id LIMIT ?2)
+                              ORDER BY queued_ms - priority * 30000, id LIMIT ?2)
                  RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
                            cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
             )?;
@@ -774,7 +808,7 @@ impl DurableQueue {
             ("ASC", "id > ?2")
         };
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, name, state, attempts, last_error, run_after FROM jobs
+            "SELECT id, name, state, attempts, last_error, run_after, priority FROM jobs
              WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR {cursor})
              ORDER BY id {order} LIMIT ?3"
         ))?;
@@ -787,6 +821,7 @@ impl DurableQueue {
                 attempts: r.get::<_, i64>(3)? as u32,
                 last_error: r.get(4)?,
                 run_after_ms: r.get(5)?,
+                priority: priority_from_i64(r.get(6)?),
                 after: Vec::new(),
             })
         })?;
@@ -905,7 +940,7 @@ impl JobQueue for DurableQueue {
     fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>> {
         let conn = self.conn.lock().unwrap();
         let row = conn.query_row(
-            "SELECT id, name, state, attempts, last_error, run_after FROM jobs WHERE id = ?1",
+            "SELECT id, name, state, attempts, last_error, run_after, priority FROM jobs WHERE id = ?1",
             [id],
             |r| {
                 Ok(QueueEntry {
@@ -915,6 +950,7 @@ impl JobQueue for DurableQueue {
                     attempts: r.get::<_, i64>(3)? as u32,
                     last_error: r.get(4)?,
                     run_after_ms: r.get(5)?,
+                    priority: priority_from_i64(r.get(6)?),
                     after: Vec::new(),
                 })
             },

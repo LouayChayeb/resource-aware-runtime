@@ -677,3 +677,56 @@ fn old_finished_jobs_are_deleted_but_not_those_a_waiting_job_needs() {
     assert_eq!(q.purge_finished(Duration::from_millis(5)).unwrap(), 3);
     assert!(ids().is_empty(), "{:?}", ids());
 }
+
+fn with_priority(p: runtime::Priority) -> runtime::EnqueueOptions<'static> {
+    runtime::EnqueueOptions {
+        priority: p,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn higher_priorities_are_claimed_first() {
+    use runtime::Priority;
+    let q = DurableQueue::open(temp_queue("prio"), 3).unwrap();
+    let normal = q.enqueue("normal", &sh("true")).unwrap();
+    let low = q
+        .enqueue_with("low", &sh("true"), with_priority(Priority::Low))
+        .unwrap()
+        .id;
+    let high = q
+        .enqueue_with("high", &sh("true"), with_priority(Priority::High))
+        .unwrap()
+        .id;
+    let order: Vec<i64> = (0..3).map(|_| q.claim(1).unwrap()[0].id).collect();
+    assert_eq!(order, [high, normal, low]);
+    assert_eq!(
+        JobQueue::entry(&q, high).unwrap().unwrap().priority,
+        Priority::High
+    );
+}
+
+#[test]
+fn a_low_priority_job_that_waited_long_enough_goes_before_a_new_high_one() {
+    use runtime::Priority;
+    let path = temp_queue("starve");
+    let q = DurableQueue::open(&path, 3).unwrap();
+    let low = q
+        .enqueue_with("low", &sh("true"), with_priority(Priority::Low))
+        .unwrap()
+        .id;
+    // Pretend it was submitted 61 s ago: more than the 60 s head start that
+    // high has over low.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE jobs SET queued_ms = queued_ms - 61000 WHERE id = ?1",
+        [low],
+    )
+    .unwrap();
+    let high = q
+        .enqueue_with("high", &sh("true"), with_priority(Priority::High))
+        .unwrap()
+        .id;
+    let order: Vec<i64> = (0..2).map(|_| q.claim(1).unwrap()[0].id).collect();
+    assert_eq!(order, [low, high], "waiting long enough beats any priority");
+}

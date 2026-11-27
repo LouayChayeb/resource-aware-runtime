@@ -119,6 +119,9 @@ needs `raed`'s permission first (a CORS preflight), which it never gives.
 `--retry-backoff-ms` changes the start), each with jitter so jobs that failed together don't all
 come back at once.
 
+**Priorities.** `"priority": "high"` (or `"low"`) moves a job ahead of normal jobs submitted up to
+30 s before it (60 s for low ones). Waiting long enough beats any priority, so nothing starves.
+
 **Cleanup.** Finished jobs are deleted 7 days after they finish (`--retention-days N`, 0 keeps them),
 except a job something still waiting depends on. A deleted job's idempotency key is free again.
 

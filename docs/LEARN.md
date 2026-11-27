@@ -199,5 +199,7 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Database triggers**: let the database stamp `finished_at` on every path into a final state, instead of remembering it in each code path. Where: migration 7 in both queue files.
 - [ ] **Data-modifying CTEs and when foreign keys are checked**: delete rows from two tables in one PostgreSQL statement. Where: `purge_finished` in `src/store/pg_queue.rs`.
 - [ ] **Background maintenance threads**: a janitor that stops with the service. Where: `janitor` in `src/service.rs`, test `finished_jobs_are_deleted_after_the_retention_period`.
+- [ ] **Priority without starvation, in SQL**: order by `queued_ms - priority × 30 s`, the same fixed-key trick as `PriorityAging`; an indexable expression. Where: `PRIORITY_STEP_MS` and migration 8 in `src/store/queue.rs`, tests `higher_priorities_are_claimed_first`, `a_low_priority_job_that_waited_long_enough_goes_before_a_new_high_one`.
+- [ ] **What can be indexed**: PostgreSQL only indexes immutable expressions, and arithmetic on `TIMESTAMPTZ` depends on the time zone, so the time is stored as milliseconds. Where: migration 8 in `src/store/pg_queue.rs`.
 - [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`

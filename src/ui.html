@@ -100,6 +100,9 @@
   .empty { color: var(--muted); text-align: center; padding: 28px 0; }
   .link { background: none; border: 0; padding: 0; color: var(--accent); text-align: left; }
   .link:hover { text-decoration: underline; }
+  .prio { font-size: 11px; color: var(--muted); }
+  select { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px;
+           background: var(--bg); color: var(--text); font: inherit; }
   .output { margin-top: 16px; }
   .output h2 { margin: 0; } .output h3 { font-size: 12px; color: var(--muted); margin: 12px 0 4px; }
   .output pre { margin: 0; padding: 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 7px;
@@ -144,6 +147,8 @@
         </div>
         <label for="delay">Start after (seconds)</label>
         <input id="delay" type="number" min="1" placeholder="right away">
+        <label for="priority">Priority</label>
+        <select id="priority"><option value="normal">normal</option><option value="high">high</option><option value="low">low</option></select>
         <label for="after">After jobs (ids, comma-separated)</label>
         <input id="after" class="mono" placeholder="e.g. 3, 4">
       </details>
@@ -261,6 +266,9 @@ function renderRows() {
       el("td", {}, (() => {
         const b = el("button", { type: "button", className: "link", title: "Show its output" }, j.name);
         b.onclick = () => showOutput(j);
+        if (j.priority === "high" || j.priority === "low") {
+          return el("span", {}, b, el("span", { className: "prio" }, " " + j.priority));
+        }
         return b;
       })()),
       el("td", {}, el("span", { className: "badge s-" + j.state }, j.state)),
@@ -374,6 +382,7 @@ $("form").addEventListener("submit", async (ev) => {
   const after = $("after").value.split(",").map((s) => s.trim()).filter(Boolean);
   if (after.some((s) => !/^\d+$/.test(s))) { say("After jobs: job ids separated by commas", true); return; }
   if (after.length) job.after = after.map(Number);
+  if ($("priority").value !== "normal") job.priority = $("priority").value;
 
   $("submit").disabled = true;
   try {
@@ -406,7 +415,7 @@ $("tokenform").addEventListener("submit", (ev) => {
 document.querySelectorAll("[data-ex]").forEach((b) => b.addEventListener("click", () => {
   const ex = EXAMPLES[b.dataset.ex];
   $("name").value = ex.name; $("program").value = ex.program; $("args").value = ex.args;
-  $("timeout").value = ex.timeout || ""; $("mem").value = ""; $("cpu").value = ""; $("delay").value = ""; $("after").value = "";
+  $("timeout").value = ex.timeout || ""; $("mem").value = ""; $("cpu").value = ""; $("delay").value = ""; $("after").value = ""; $("priority").value = "normal";
   if (ex.timeout) document.querySelector("details").open = true;
 }));
 

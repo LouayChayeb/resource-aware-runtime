@@ -28,7 +28,7 @@ use postgres::{Client, NoTls};
 use super::StoreResult;
 use super::queue::{
     Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, JobOutput, JobQueue, ListFilter,
-    ProcessSpec, QueueEntry, dependency_failed_sql, group_deps,
+    ProcessSpec, QueueEntry, dependency_failed_sql, group_deps, priority_from_i64,
 };
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
@@ -94,6 +94,15 @@ const MIGRATIONS: &[&str] = &[
     FOR EACH ROW
     WHEN (NEW.state IN ('done', 'failed', 'cancelled') AND OLD.state IS DISTINCT FROM NEW.state)
     EXECUTE FUNCTION queue_jobs_mark_finished();",
+    // 8: priorities; see PRIORITY_STEP_MS in queue.rs. The submit time is
+    // kept in milliseconds so the ordering key can be indexed (PostgreSQL
+    // won't index arithmetic on TIMESTAMPTZ: it depends on the time zone).
+    "ALTER TABLE queue_jobs
+         ADD COLUMN priority SMALLINT NOT NULL DEFAULT 1,
+         ADD COLUMN queued_ms BIGINT NOT NULL
+             DEFAULT (extract(epoch FROM now()) * 1000)::bigint;
+    CREATE INDEX queue_jobs_by_turn
+        ON queue_jobs(state, (queued_ms - priority * 30000), id);",
 ];
 
 pub struct PgQueue {
@@ -197,7 +206,12 @@ impl JobQueue for PgQueue {
         spec: &ProcessSpec,
         options: EnqueueOptions,
     ) -> StoreResult<Enqueued> {
-        let EnqueueOptions { key, delay, after } = options;
+        let EnqueueOptions {
+            key,
+            delay,
+            after,
+            priority,
+        } = options;
         let delay_secs: Option<f64> = delay.map(|d| d.as_secs_f64());
         let l = &spec.limits;
         let mut client = self.client.lock().unwrap();
@@ -206,10 +220,11 @@ impl JobQueue for PgQueue {
         let row = tx.query_opt(
             "INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
                                      cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key,
-                                     run_after)
+                                     run_after, priority)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                      CASE WHEN $11::float8 IS NULL THEN NULL
-                          ELSE now() + $11::float8 * interval '1 second' END)
+                          ELSE now() + $11::float8 * interval '1 second' END,
+                     $12)
              ON CONFLICT (idem_key) DO NOTHING
              RETURNING id",
             &[
@@ -224,6 +239,7 @@ impl JobQueue for PgQueue {
                 &opt_i64(l.cgroup.max_pids),
                 &key,
                 &delay_secs,
+                &(priority as i16),
             ],
         )?;
         let done = match row {
@@ -264,7 +280,7 @@ impl JobQueue for PgQueue {
                                              JOIN queue_jobs p ON p.id = d.dep_id
                                              WHERE d.job_id = queue_jobs.id
                                                AND p.state <> 'done')
-                           ORDER BY id LIMIT $3
+                           ORDER BY queued_ms - priority * 30000, id LIMIT $3
                            FOR UPDATE SKIP LOCKED)
               RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
                         cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
@@ -374,7 +390,7 @@ impl JobQueue for PgQueue {
         let rows = client.query(
             &format!(
                 "SELECT id, name, state, attempts, last_error,
-                        (extract(epoch FROM run_after) * 1000)::bigint
+                        (extract(epoch FROM run_after) * 1000)::bigint, priority
                    FROM queue_jobs
                   WHERE ($1::text IS NULL OR state = $1) AND ($2::bigint IS NULL OR {cursor})
                   ORDER BY id {order} LIMIT $3"
@@ -401,7 +417,7 @@ impl JobQueue for PgQueue {
         let mut client = self.client.lock().unwrap();
         let row = client.query_opt(
             "SELECT id, name, state, attempts, last_error,
-                    (extract(epoch FROM run_after) * 1000)::bigint
+                    (extract(epoch FROM run_after) * 1000)::bigint, priority
                FROM queue_jobs WHERE id = $1",
             &[&id],
         )?;
@@ -520,6 +536,7 @@ fn entry_from_row(r: &postgres::Row) -> QueueEntry {
         attempts: r.get::<_, i32>(3) as u32,
         last_error: r.get(4),
         run_after_ms: r.get(5),
+        priority: priority_from_i64(r.get::<_, i16>(6) as i64),
         after: Vec::new(),
     }
 }
