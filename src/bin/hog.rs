@@ -3,10 +3,13 @@
 //!   hog --reserve 1024   reserve 1 GiB of address space without touching it
 //!   hog --mem 300        allocate and touch 300 MiB, then exit
 //!   hog --spin-ms 5000   burn CPU for 5 seconds
+//!   hog --threads 2      ...on 2 cores at once (with --spin-ms)
 //!   hog --sleep-ms 500   sleep, using no CPU
 //!   hog --exit 3         exit with code 3
 //!
-//! Options can be combined and run in that order.
+//! Options can be combined and run in that order. Memory from --mem is held
+//! until the program ends, so `--mem 500 --sleep-ms 2000` holds 500 MiB for
+//! two seconds.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -24,22 +27,31 @@ fn main() {
     if let Some(r) = &reserved {
         println!("reserved {} MiB", r.len() >> 20);
     }
-    if let Some(mib) = value("--mem") {
+    // Named `_held`, not `_`: a `_` binding would drop the memory at once.
+    let _held = value("--mem").map(|mib| {
         let mut buffer = vec![0u8; (mib as usize) << 20];
         // Write one byte per page so the memory is really resident.
         for i in (0..buffer.len()).step_by(4096) {
             buffer[i] = 1;
         }
-        black_box(&buffer);
         println!("allocated {mib} MiB");
-    }
+        black_box(buffer)
+    });
     if let Some(ms) = value("--spin-ms") {
-        let start = Instant::now();
-        let mut x = 0u64;
-        while start.elapsed() < Duration::from_millis(ms) {
-            x = black_box(x.wrapping_add(1));
+        let spin = move || {
+            let start = Instant::now();
+            let mut x = 0u64;
+            while start.elapsed() < Duration::from_millis(ms) {
+                x = black_box(x.wrapping_add(1));
+            }
+        };
+        let threads = value("--threads").unwrap_or(1).max(1);
+        let others: Vec<_> = (1..threads).map(|_| std::thread::spawn(spin)).collect();
+        spin();
+        for t in others {
+            t.join().unwrap();
         }
-        println!("spun {ms} ms");
+        println!("spun {ms} ms on {threads} threads");
     }
     if let Some(ms) = value("--sleep-ms") {
         std::thread::sleep(Duration::from_millis(ms));
