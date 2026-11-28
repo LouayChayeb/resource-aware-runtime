@@ -779,7 +779,10 @@ impl DurableQueue {
         // Which jobs: picked inside the UPDATE when this runner has no
         // groups (the common case: one statement; jobs of any group are left
         // for a runner that knows it), or chosen by `admit_grouped` first.
-        // Measured on 2,000 tiny jobs: always choosing first cost 12 %.
+        // `cargo bench --bench claim` shows both paths within noise of each
+        // other (about 2,600 jobs/s here); the single statement is simply
+        // less work. (A first end-to-end run suggested 12 %; repeated,
+        // interleaved runs didn't confirm it.)
         let (limit, now) = (limit as i64, now_ms());
         let chosen: String;
         let (ids, params): (&str, Vec<&dyn rusqlite::ToSql>) = if self.groups.is_empty() {

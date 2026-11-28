@@ -58,5 +58,9 @@ harness = false
 name = "pg_pool"
 harness = false
 
+[[bench]]
+name = "claim"
+harness = false
+
 [target."cfg(rae_loom)".dependencies]
 loom = "0.7.3"

@@ -31,6 +31,7 @@ Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (
 | Idle `raed` holding one delayed job, CPU over 2 s | 2,050 ms before the polling fix, 60 ms after |
 | 6 runners racing for a concurrency group of 2 (PostgreSQL) | never more than 2; 10–12 at once without the advisory lock |
 | PostgreSQL restarted under a running `raed` (12 jobs) | all done, one attempt each, no history record lost |
+| Queue alone, claim 8 + complete each (`cargo bench --bench claim`) | SQLite ~2,600 jobs/s; PostgreSQL ~200 jobs/s, bound by ~3 ms per round trip (WSL2 to Docker); groups cost no measurable extra |
 
 ## Honest limits
 
@@ -233,6 +234,7 @@ cargo bench --bench false_sharing       # packed vs. cache-line-padded counters
 cargo bench --bench scheduler           # O(n) scan vs. O(log n) tree per scheduling decision
 cargo bench --bench steal               # central queue vs. work stealing on fork-join work
 cargo bench --bench pg_pool             # shared connection vs. connect per query vs. pools (needs PostgreSQL)
+cargo bench --bench claim               # the durable queue alone: claims per second, with and without groups
 cargo bench --bench global_alloc        # glibc under every allocation...
 cargo bench --bench global_alloc --features thread-cache-alloc   # ...vs. this crate's allocator
 
