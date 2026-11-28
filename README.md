@@ -128,6 +128,10 @@ come back at once.
 answers 503 with `Retry-After: 5` instead of letting every job's wait grow without end. It is a
 soft limit: submissions arriving at the same moment can overshoot it slightly.
 
+**Slow clients.** 8 threads answer requests; a request must arrive whole within 5 s (408
+otherwise), and when all threads are busy and 32 connections already wait, new ones get 503 at
+once. One stalled or trickling client can't stop the others.
+
 **Cleanup.** Finished jobs are deleted 7 days after they finish (`--retention-days N`, 0 keeps them),
 except a job something still waiting depends on. A deleted job's idempotency key is free again.
 

@@ -1,16 +1,23 @@
 //! A tiny HTTP/1.1 server built directly on `std::net`, used for
 //! `GET /metrics` and for the `raed` job API.
 //!
-//! It handles one request at a time and closes each connection after
-//! answering (`Connection: close`). That is plenty for a metrics scraper and
-//! a small control API, and keeps the code small.
+//! A fixed number of threads answer connections; each connection carries one
+//! request and is closed after the answer (`Connection: close`). Limits keep
+//! one client from taking the server:
+//!
+//! - a whole request must arrive within a deadline, so a client sending a
+//!   byte now and then (a "slowloris") is cut off instead of holding a
+//!   thread forever;
+//! - while every thread is busy and a few connections already wait, new
+//!   ones get an immediate 503 instead of piling up.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::exec::pool::MetricsHandle;
 
@@ -104,6 +111,7 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         415 => "Unsupported Media Type",
         413 => "Payload Too Large",
@@ -113,19 +121,49 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Serves requests on a background thread until dropped.
+/// How many connections are answered at once, how many may wait, and how
+/// long a client has to send its whole request.
+#[derive(Debug, Clone, Copy)]
+pub struct ServerLimits {
+    pub threads: usize,
+    /// Accepted connections waiting for a free thread; beyond that, 503.
+    pub backlog: usize,
+    /// From accepting the connection to having read the whole request.
+    pub request_deadline: Duration,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        ServerLimits {
+            threads: 8,
+            backlog: 32,
+            request_deadline: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Serves requests on background threads until dropped.
 pub struct HttpServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl HttpServer {
     /// Starts serving on `addr` (e.g. "127.0.0.1:9898", or port 0 for any
-    /// free port). `handler` answers every request.
+    /// free port) with the default limits. `handler` answers every request,
+    /// from several threads at once.
     pub fn start(
         addr: &str,
-        handler: impl Fn(&Request) -> Response + Send + 'static,
+        handler: impl Fn(&Request) -> Response + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::start_with(addr, ServerLimits::default(), handler)
+    }
+
+    pub fn start_with(
+        addr: &str,
+        limits: ServerLimits,
+        handler: impl Fn(&Request) -> Response + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         // Non-blocking accept, so the thread can notice `stop` between
@@ -133,26 +171,59 @@ impl HttpServer {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
+        let handler = Arc::new(handler);
+        // A bounded channel: `try_send` fails at once when it is full.
+        let (to_workers, connections) = mpsc::sync_channel::<(TcpStream, Instant)>(limits.backlog);
+        let connections = Arc::new(Mutex::new(connections));
 
-        let thread = {
-            let stop = Arc::clone(&stop);
-            thread::Builder::new().name("http".into()).spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        // A broken client only affects its own request.
-                        Ok((stream, _)) => {
-                            let _ = serve(stream, &handler);
+        let mut threads = Vec::new();
+        for i in 0..limits.threads.max(1) {
+            let (connections, handler) = (Arc::clone(&connections), Arc::clone(&handler));
+            threads.push(
+                thread::Builder::new()
+                    .name(format!("http-{i}"))
+                    .spawn(move || {
+                        loop {
+                            // The lock is held only while waiting for a connection;
+                            // it is released before the request is served.
+                            let next = connections.lock().unwrap().recv();
+                            let Ok((stream, accepted)) = next else {
+                                return; // the accept thread is gone: shutting down
+                            };
+                            // A broken or slow client only affects its own request.
+                            let _ = serve(stream, &*handler, accepted + limits.request_deadline);
                         }
-                        Err(_) => thread::sleep(Duration::from_millis(10)),
+                    })?,
+            );
+        }
+
+        threads.push({
+            let stop = Arc::clone(&stop);
+            thread::Builder::new()
+                .name("http-accept".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                match to_workers.try_send((stream, Instant::now())) {
+                                    Ok(()) => {}
+                                    Err(TrySendError::Full((stream, _))) => {
+                                        let _ = refuse_busy(stream);
+                                    }
+                                    Err(TrySendError::Disconnected(_)) => return,
+                                }
+                            }
+                            Err(_) => thread::sleep(Duration::from_millis(10)),
+                        }
                     }
-                }
-            })?
-        };
+                    // Dropping `to_workers` here ends the workers' loops.
+                })?
+        });
 
         Ok(HttpServer {
             addr,
             stop,
-            thread: Some(thread),
+            threads,
         })
     }
 
@@ -165,10 +236,21 @@ impl HttpServer {
 impl Drop for HttpServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }
+}
+
+/// Answers 503 at once, without reading the request: every thread is busy
+/// and the backlog is full.
+fn refuse_busy(mut stream: TcpStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(Duration::from_millis(100)))?;
+    write_response(
+        &mut stream,
+        &Response::text(503, "busy, try again\n").retry_after(1),
+    )
 }
 
 /// Serves `GET /metrics` for a pool.
@@ -198,12 +280,57 @@ fn header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-/// Reads one request, answers it.
-fn serve(mut stream: TcpStream, handler: &impl Fn(&Request) -> Response) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+/// Reads into `chunk`, waiting at most until `deadline`. A timeout on each
+/// read alone isn't enough: a client sending one byte just before every
+/// timeout would never hit it.
+fn read_before(stream: &mut TcpStream, chunk: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    stream.set_read_timeout(Some(left))?;
+    stream.read(chunk)
+}
 
+/// Reads one request (all of it before `deadline`), answers it.
+fn serve(
+    mut stream: TcpStream,
+    handler: &impl Fn(&Request) -> Response,
+    deadline: Instant,
+) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    match read_request(&mut stream, deadline) {
+        Ok(Incoming::Request(request)) => write_response(&mut stream, &handler(&request)),
+        Ok(Incoming::TooLarge) => {
+            write_response(&mut stream, &Response::text(413, "body too large\n"))
+        }
+        Ok(Incoming::Gone) => Ok(()),
+        Err(e) if is_timeout(&e) => write_response(
+            &mut stream,
+            &Response::text(408, "the request took too long to arrive\n"),
+        ),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+enum Incoming {
+    Request(Request),
+    /// `Content-Length` over `MAX_BODY`: answered 413 without reading it.
+    TooLarge,
+    /// The client closed the connection early, or sent over 64 KiB of
+    /// headers.
+    Gone,
+}
+
+fn read_request(stream: &mut TcpStream, deadline: Instant) -> io::Result<Incoming> {
     // Headers first: read until the blank line.
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -211,9 +338,9 @@ fn serve(mut stream: TcpStream, handler: &impl Fn(&Request) -> Response) -> io::
         if let Some(end) = header_end(&buf) {
             break end;
         }
-        let n = stream.read(&mut chunk)?;
+        let n = read_before(stream, &mut chunk, deadline)?;
         if n == 0 || buf.len() > 64 * 1024 {
-            return Ok(());
+            return Ok(Incoming::Gone);
         }
         buf.extend_from_slice(&chunk[..n]);
     };
@@ -234,33 +361,35 @@ fn serve(mut stream: TcpStream, handler: &impl Fn(&Request) -> Response) -> io::
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(0);
 
-    let response = if content_length > MAX_BODY {
-        Response::text(413, "body too large\n")
-    } else {
-        // The body: whatever came with the headers, then the rest.
-        let mut body = buf[head_len..].to_vec();
-        while body.len() < content_length {
-            let n = stream.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            body.extend_from_slice(&chunk[..n]);
+    if content_length > MAX_BODY {
+        return Ok(Incoming::TooLarge);
+    }
+    // The body: whatever came with the headers, then the rest.
+    let mut body = buf[head_len..].to_vec();
+    while body.len() < content_length {
+        let n = read_before(stream, &mut chunk, deadline)?;
+        if n == 0 {
+            return Ok(Incoming::Gone);
         }
-        body.truncate(content_length);
-        handler(&Request {
-            method,
-            path,
-            headers,
-            body,
-        })
-    };
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+    Ok(Incoming::Request(Request {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
 
+fn write_response(stream: &mut TcpStream, response: &Response) -> io::Result<()> {
     let retry_after = response
         .retry_after
         .map(|s| format!("Retry-After: {s}\r\n"))
         .unwrap_or_default();
-    write!(
-        stream,
+    // Formatted first, then sent with one write: `write!` straight to the
+    // socket sends every piece as its own write (and often its own packet).
+    let text = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{retry_after}\
          Connection: close\r\n\r\n{}",
         response.status,
@@ -268,7 +397,8 @@ fn serve(mut stream: TcpStream, handler: &impl Fn(&Request) -> Response) -> io::
         response.content_type,
         response.body.len(),
         response.body
-    )?;
+    );
+    stream.write_all(text.as_bytes())?;
     stream.flush()
 }
 
