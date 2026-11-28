@@ -585,3 +585,28 @@ fn a_repeated_retry_with_the_same_key_creates_one_job() {
     );
     assert_eq!(q.queued().unwrap(), 1);
 }
+
+#[test]
+fn a_schedule_is_due_once_per_time_on_the_database_clock() {
+    let Some(s) = schema() else { return };
+    let q = queue(&s, Duration::from_secs(30));
+    // No anchor: it starts now, on the database's clock, so it is due at once.
+    let sched = q
+        .add_schedule("backup", "{}", Duration::from_secs(3600), None)
+        .unwrap();
+    let due = q.due_schedules().unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(
+        due[0].1, sched.anchor_ms,
+        "the first run is due at the anchor"
+    );
+    // Two runners record the same run: exactly one wins.
+    let other = queue(&s, Duration::from_secs(30));
+    let won = [
+        q.advance_schedule(sched.id, due[0].1).unwrap(),
+        other.advance_schedule(sched.id, due[0].1).unwrap(),
+    ];
+    assert_eq!(won, [true, false]);
+    assert!(q.due_schedules().unwrap().is_empty());
+    assert!(q.delete_schedule(sched.id).unwrap());
+}

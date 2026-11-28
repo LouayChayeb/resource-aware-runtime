@@ -35,8 +35,8 @@ use postgres::{Client, NoTls};
 use super::StoreResult;
 use super::queue::{
     Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, GroupLimits, JobOutput, JobQueue,
-    ListFilter, ProcessSpec, QueueEntry, RETRYABLE, RetryOutcome, admit, dependency_failed_sql,
-    group_deps, priority_from_i64, room,
+    LATEST_DUE, ListFilter, ProcessSpec, QueueEntry, RETRYABLE, RetryOutcome, SCHEDULE_COLUMNS,
+    Schedule, admit, dependency_failed_sql, group_deps, priority_from_i64, room,
 };
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
@@ -113,7 +113,20 @@ const MIGRATIONS: &[&str] = &[
         ON queue_jobs(state, (queued_ms - priority * 30000), id);",
     // 9: concurrency groups (see `GroupLimits`).
     "ALTER TABLE queue_jobs ADD COLUMN grp TEXT;",
+    // 10: schedules (see `JobQueue::add_schedule`).
+    "CREATE TABLE queue_schedules (
+        id          BIGSERIAL PRIMARY KEY,
+        name        TEXT   NOT NULL,
+        job         TEXT   NOT NULL,
+        every_ms    BIGINT NOT NULL CHECK (every_ms > 0),
+        anchor_ms   BIGINT NOT NULL,
+        last_due_ms BIGINT
+    );",
 ];
+
+/// The database's clock in Unix milliseconds: every runner, on every
+/// machine, computes due times from the same clock.
+const DB_NOW_MS: &str = "(extract(epoch FROM now()) * 1000)::bigint";
 
 /// Separates group advisory locks from the migration lock and anything
 /// else that uses advisory locks on the same database.
@@ -693,6 +706,64 @@ impl JobQueue for PgQueue {
         Ok(deleted as usize)
     }
 
+    fn add_schedule(
+        &self,
+        name: &str,
+        job: &str,
+        every: Duration,
+        anchor_ms: Option<i64>,
+    ) -> StoreResult<Schedule> {
+        let row = self.client()?.query_one(
+            &format!(
+                "INSERT INTO queue_schedules (name, job, every_ms, anchor_ms)
+                 VALUES ($1, $2, $3, COALESCE($4, {DB_NOW_MS}))
+                 RETURNING {SCHEDULE_COLUMNS}"
+            ),
+            &[&name, &job, &(every.as_millis() as i64), &anchor_ms],
+        )?;
+        Ok(schedule_from_row(&row))
+    }
+
+    fn schedules(&self) -> StoreResult<Vec<Schedule>> {
+        let rows = self.client()?.query(
+            &format!("SELECT {SCHEDULE_COLUMNS} FROM queue_schedules ORDER BY id"),
+            &[],
+        )?;
+        Ok(rows.iter().map(schedule_from_row).collect())
+    }
+
+    fn delete_schedule(&self, id: i64) -> StoreResult<bool> {
+        Ok(self
+            .client()?
+            .execute("DELETE FROM queue_schedules WHERE id = $1", &[&id])?
+            == 1)
+    }
+
+    fn due_schedules(&self) -> StoreResult<Vec<(Schedule, i64)>> {
+        let due = LATEST_DUE.replace("NOW", DB_NOW_MS);
+        let rows = self.client()?.query(
+            &format!(
+                "SELECT {SCHEDULE_COLUMNS}, {due} FROM queue_schedules
+                  WHERE {DB_NOW_MS} >= anchor_ms AND (last_due_ms IS NULL OR {due} > last_due_ms)
+                  ORDER BY id"
+            ),
+            &[],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|r| (schedule_from_row(r), r.get(6)))
+            .collect())
+    }
+
+    fn advance_schedule(&self, id: i64, due_ms: i64) -> StoreResult<bool> {
+        let changed = self.client()?.execute(
+            "UPDATE queue_schedules SET last_due_ms = $2
+              WHERE id = $1 AND (last_due_ms IS NULL OR last_due_ms < $2)",
+            &[&id, &due_ms],
+        )?;
+        Ok(changed == 1)
+    }
+
     fn counts(&self) -> StoreResult<Vec<(String, u64)>> {
         let rows = self.client()?.query(
             "SELECT state, COUNT(*) FROM queue_jobs GROUP BY state ORDER BY state",
@@ -710,6 +781,17 @@ impl JobQueue for PgQueue {
             &[],
         )?;
         Ok(row.get::<_, i64>(0) as u64)
+    }
+}
+
+fn schedule_from_row(r: &postgres::Row) -> Schedule {
+    Schedule {
+        id: r.get(0),
+        name: r.get(1),
+        job: r.get(2),
+        every_ms: r.get(3),
+        anchor_ms: r.get(4),
+        last_due_ms: r.get(5),
     }
 }
 

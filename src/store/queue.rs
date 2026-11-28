@@ -176,6 +176,41 @@ pub trait JobQueue: Send + Sync {
     /// waiting or running job still depends on. Returns how many. Their
     /// idempotency keys become free again.
     fn purge_finished(&self, older_than: Duration) -> StoreResult<usize>;
+
+    /// Saves a schedule: `job` (opaque JSON, the caller's job description)
+    /// is due at `anchor_ms + k × every_ms` for k = 0, 1, 2… `anchor_ms`
+    /// `None`: now, on the queue's clock.
+    fn add_schedule(
+        &self,
+        name: &str,
+        job: &str,
+        every: Duration,
+        anchor_ms: Option<i64>,
+    ) -> StoreResult<Schedule>;
+    /// Every schedule, oldest first.
+    fn schedules(&self) -> StoreResult<Vec<Schedule>>;
+    /// `false` if there was no such schedule.
+    fn delete_schedule(&self, id: i64) -> StoreResult<bool>;
+    /// Schedules with a due time (on the queue's clock) they haven't run
+    /// yet, each with its latest such time. Missed earlier times are not
+    /// returned: after an outage a schedule runs once, not once per miss.
+    fn due_schedules(&self) -> StoreResult<Vec<(Schedule, i64)>>;
+    /// Records that the run due at `due_ms` was queued. `false` if another
+    /// runner already recorded it (or a later one).
+    fn advance_schedule(&self, id: i64, due_ms: i64) -> StoreResult<bool>;
+}
+
+/// A recurring job: see `JobQueue::add_schedule`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Schedule {
+    pub id: i64,
+    pub name: String,
+    /// The job to queue each time, as the caller gave it (JSON).
+    pub job: String,
+    pub every_ms: i64,
+    pub anchor_ms: i64,
+    /// The last due time a run was queued for.
+    pub last_due_ms: Option<i64>,
 }
 
 /// Which jobs `JobQueue::list` returns. The default is every job, oldest
@@ -417,7 +452,24 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX jobs_by_turn ON jobs(state, (queued_ms - priority * 30000), id);",
     // 9: concurrency groups (see `GroupLimits`).
     "ALTER TABLE jobs ADD COLUMN grp TEXT;",
+    // 10: schedules (see `JobQueue::add_schedule`).
+    "CREATE TABLE schedules (
+        id          INTEGER PRIMARY KEY,
+        name        TEXT    NOT NULL,
+        job         TEXT    NOT NULL,
+        every_ms    INTEGER NOT NULL CHECK (every_ms > 0),
+        anchor_ms   INTEGER NOT NULL,
+        last_due_ms INTEGER
+    );",
 ];
+
+/// The latest due time at or before `now` of a schedule (SQL, the same on
+/// both backends: integer division rounds down for times after the
+/// anchor, the only ones used).
+pub(crate) const LATEST_DUE: &str = "anchor_ms + ((NOW - anchor_ms) / every_ms) * every_ms";
+
+/// Schedule columns, in `Schedule` field order.
+pub(crate) const SCHEDULE_COLUMNS: &str = "id, name, job, every_ms, anchor_ms, last_due_ms";
 
 /// How many jobs of each group may run at once, across every runner that
 /// uses the queue with the same limits. A job names its group when it is
@@ -578,6 +630,17 @@ fn process_alive(pid: i64) -> bool {
     // SAFETY: signal 0 only checks permissions and existence.
     let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn schedule_from_row(r: &rusqlite::Row) -> rusqlite::Result<Schedule> {
+    Ok(Schedule {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        job: r.get(2)?,
+        every_ms: r.get(3)?,
+        anchor_ms: r.get(4)?,
+        last_due_ms: r.get(5)?,
+    })
 }
 
 fn opt_u64(v: Option<u64>) -> Option<i64> {
@@ -1080,6 +1143,60 @@ impl JobQueue for DurableQueue {
         }
         tx.commit()?;
         Ok(ids.len())
+    }
+    fn add_schedule(
+        &self,
+        name: &str,
+        job: &str,
+        every: Duration,
+        anchor_ms: Option<i64>,
+    ) -> StoreResult<Schedule> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            &format!(
+                "INSERT INTO schedules (name, job, every_ms, anchor_ms) VALUES (?1, ?2, ?3, ?4)
+                 RETURNING {SCHEDULE_COLUMNS}"
+            ),
+            params![
+                name,
+                job,
+                every.as_millis() as i64,
+                anchor_ms.unwrap_or_else(now_ms)
+            ],
+            schedule_from_row,
+        )?)
+    }
+    fn schedules(&self) -> StoreResult<Vec<Schedule>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SCHEDULE_COLUMNS} FROM schedules ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([], schedule_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+    fn delete_schedule(&self, id: i64) -> StoreResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM schedules WHERE id = ?1", [id])? == 1)
+    }
+    fn due_schedules(&self) -> StoreResult<Vec<(Schedule, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let due = LATEST_DUE.replace("NOW", "?1");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SCHEDULE_COLUMNS}, {due} FROM schedules
+              WHERE ?1 >= anchor_ms AND (last_due_ms IS NULL OR {due} > last_due_ms)
+              ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([now_ms()], |r| Ok((schedule_from_row(r)?, r.get(6)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+    fn advance_schedule(&self, id: i64, due_ms: i64) -> StoreResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE schedules SET last_due_ms = ?2
+              WHERE id = ?1 AND (last_due_ms IS NULL OR last_due_ms < ?2)",
+            [id, due_ms],
+        )?;
+        Ok(changed == 1)
     }
     fn cancel(&self, id: i64) -> StoreResult<CancelOutcome> {
         DurableQueue::cancel(self, id)

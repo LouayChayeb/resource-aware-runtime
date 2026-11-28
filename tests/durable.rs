@@ -873,6 +873,32 @@ impl JobQueue for Flaky {
         self.check()?;
         self.inner.purge_finished(older_than)
     }
+    fn add_schedule(
+        &self,
+        name: &str,
+        job: &str,
+        every: std::time::Duration,
+        anchor_ms: Option<i64>,
+    ) -> runtime::store::StoreResult<runtime::Schedule> {
+        self.check()?;
+        self.inner.add_schedule(name, job, every, anchor_ms)
+    }
+    fn schedules(&self) -> runtime::store::StoreResult<Vec<runtime::Schedule>> {
+        self.check()?;
+        self.inner.schedules()
+    }
+    fn delete_schedule(&self, id: i64) -> runtime::store::StoreResult<bool> {
+        self.check()?;
+        self.inner.delete_schedule(id)
+    }
+    fn due_schedules(&self) -> runtime::store::StoreResult<Vec<(runtime::Schedule, i64)>> {
+        self.check()?;
+        self.inner.due_schedules()
+    }
+    fn advance_schedule(&self, id: i64, due_ms: i64) -> runtime::store::StoreResult<bool> {
+        self.check()?;
+        self.inner.advance_schedule(id, due_ms)
+    }
 }
 
 #[test]
@@ -1048,4 +1074,50 @@ fn a_repeated_retry_with_the_same_key_creates_one_job() {
     // Without a key, every retry is a new job.
     assert!(matches!(q.retry(old).unwrap(), RetryOutcome::Queued(n) if n != new));
     assert_eq!(q.queued().unwrap(), 2);
+}
+
+#[test]
+fn a_schedule_is_due_once_per_time_and_skips_missed_ones() {
+    use std::time::Duration;
+    let q = DurableQueue::open(temp_queue("schedules"), 3).unwrap();
+    // Started 2.5 intervals ago: due at +0, +1 s and +2 s; only +2 s counts.
+    let anchor = now_ms() - 2_500;
+    let s = q
+        .add_schedule(
+            "backup",
+            r#"{"program":"true"}"#,
+            Duration::from_secs(1),
+            Some(anchor),
+        )
+        .unwrap();
+    let later = q
+        .add_schedule(
+            "later",
+            "{}",
+            Duration::from_secs(1),
+            Some(now_ms() + 60_000),
+        )
+        .unwrap();
+    let due = q.due_schedules().unwrap();
+    assert_eq!(due.len(), 1, "a schedule that hasn't started isn't due");
+    assert_eq!((due[0].0.id, due[0].1), (s.id, anchor + 2_000));
+
+    assert!(q.advance_schedule(s.id, anchor + 2_000).unwrap());
+    assert!(
+        !q.advance_schedule(s.id, anchor + 2_000).unwrap(),
+        "only once"
+    );
+    assert!(
+        !q.advance_schedule(s.id, anchor + 1_000).unwrap(),
+        "never backwards"
+    );
+    assert!(
+        q.due_schedules().unwrap().is_empty(),
+        "not due again until +3 s"
+    );
+
+    assert_eq!(q.schedules().unwrap().len(), 2);
+    assert!(q.delete_schedule(later.id).unwrap());
+    assert!(!q.delete_schedule(later.id).unwrap());
+    assert_eq!(q.schedules().unwrap()[0].last_due_ms, Some(anchor + 2_000));
 }
