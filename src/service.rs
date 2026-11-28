@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::exec::admission::{Admission as ResourceAdmission, Budget};
 use crate::exec::job::Priority;
 use crate::exec::pool::{MetricsHandle, WorkerPool};
 use crate::isolation::cgroup::CgroupLimits;
@@ -40,7 +41,7 @@ use crate::store::queue::{
     Backoff, CancelOutcome, DurableQueue, EnqueueOptions, JobQueue, ListFilter, ProcessSpec,
     QueueEntry, RetryOutcome, Schedule,
 };
-use crate::store::runner::{RunnerStats, Wake, serve_queue_with};
+use crate::store::runner::{RunnerStats, ServeOptions, Wake, serve_queue_with};
 use crate::store::sqlite::SqliteStore;
 use crate::store::{HistoryStore, StoreResult};
 
@@ -85,6 +86,11 @@ pub struct ServiceConfig {
     /// Concurrency groups a job may name, and how many of each may run at
     /// once (`gpu` → 1). Every `raed` sharing a queue should use the same.
     pub groups: GroupLimits,
+    /// Resource-aware admission: start a job only if its expected CPU and
+    /// memory (learned from earlier runs of the same name) fit in this
+    /// budget. `workers` is then only a ceiling. `None`: `workers` jobs at
+    /// a time, whatever they need.
+    pub admission: Option<Budget>,
     /// With a token, every `/jobs` request must send `Authorization: Bearer
     /// <token>`. Without one, raed only answers requests addressed to this
     /// machine (`Host: localhost`, `127.0.0.1` or `[::1]`) and refuses to
@@ -314,15 +320,20 @@ impl Service {
             // Measured: about 1 ms of idle per job per worker (20 % slower on
             // 1 ms jobs, ~0.1 % on 1 s jobs).
             let in_flight = config.workers;
+            let admission = config.admission;
             thread::Builder::new()
                 .name("runner".into())
                 .spawn(move || {
+                    let options = ServeOptions {
+                        in_flight,
+                        exit_when_empty: false,
+                        wake: Some(&wake),
+                        admission: admission.map(ResourceAdmission::new),
+                    };
                     let stats = serve_queue_with(
                         &*queue,
                         &mut pool,
-                        in_flight,
                         &|| stop.load(Ordering::SeqCst),
-                        false,
                         &mut |report| {
                             // Twice: the first write after a database restart
                             // hits the dead connection, which the pool then
@@ -335,7 +346,7 @@ impl Service {
                                 eprintln!("raed: could not save job {} to history: {e}", report.id);
                             }
                         },
-                        Some(&wake),
+                        options,
                     );
                     pool.shutdown();
                     stats

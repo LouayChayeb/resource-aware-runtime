@@ -20,6 +20,12 @@
 //!                                            (0 turns any of these three off)
 //!         [--group NAME=MAX]...              at most MAX jobs of group NAME run at once
 //!                                            (jobs join one with "group": "NAME")
+//!         [--aware [--cores C] [--memory-mb M]]
+//!                                            start a job only if its expected CPU and
+//!                                            memory (learned per job name) fit in what is
+//!                                            free; --workers becomes a ceiling. The budget
+//!                                            is this process's cgroup limits (or the whole
+//!                                            machine), 90 % of the memory, unless given
 //!         [--token TOKEN]                    require `Authorization: Bearer TOKEN` on /jobs
 //!                                            (or set RAE_TOKEN, which `ps` can't show)
 //!
@@ -44,6 +50,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
+use runtime::exec::admission::Budget;
 use runtime::service::{Backend, GroupLimits, JobLimits, Service, ServiceConfig, stop_on_signals};
 
 /// Every `--group NAME=MAX`, e.g. `--group gpu=1 --group backup=2`.
@@ -121,6 +128,15 @@ fn main() {
             n => Some(n),
         },
         groups: groups(&args),
+        admission: args.iter().any(|a| a == "--aware").then(|| {
+            let detected = Budget::detect();
+            Budget {
+                cores: option("--cores").map_or(detected.cores, |c| c.parse().expect("--cores")),
+                memory: option("--memory-mb").map_or(detected.memory, |m| {
+                    m.parse::<u64>().expect("--memory-mb") << 20
+                }),
+            }
+        }),
         job_limits: JobLimits {
             default_timeout: secs_or_none(&option, "--default-timeout-secs", 3600),
             max_timeout: secs_or_none(&option, "--max-timeout-secs", 24 * 3600),
@@ -151,6 +167,15 @@ fn main() {
         service.addr(),
         config.workers
     );
+    match config.admission {
+        Some(b) => println!(
+            "raed: resource-aware admission, budget {:.1} cores, {} MiB (workers: at most {})",
+            b.cores,
+            b.memory >> 20,
+            config.workers
+        ),
+        None => println!("raed: {} jobs at a time", config.workers),
+    }
     println!(
         "raed: {}",
         if config.token.is_some() {

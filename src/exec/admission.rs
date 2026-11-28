@@ -93,6 +93,78 @@ pub struct Budget {
     pub memory: u64,
 }
 
+impl Budget {
+    /// Share of the memory limit given to jobs; the rest is left for raed
+    /// itself and the page cache.
+    const MEMORY_SHARE: f64 = 0.9;
+
+    /// What this process may use: the tightest CPU and memory limits of
+    /// its cgroup and every cgroup above it (cgroup v2), or, without
+    /// limits, the whole machine.
+    pub fn detect() -> Budget {
+        let path = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("0::"))
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let machine = Budget {
+            cores: std::thread::available_parallelism().map_or(1, |n| n.get()) as f64,
+            memory: meminfo_total().unwrap_or(1 << 30),
+        };
+        Budget::from_cgroups(std::path::Path::new("/sys/fs/cgroup"), &path, machine)
+    }
+
+    /// `machine`, lowered by the limits found in the cgroup `path` under
+    /// `root` and its ancestors.
+    pub fn from_cgroups(root: &std::path::Path, path: &str, machine: Budget) -> Budget {
+        let mut cores = machine.cores;
+        let mut memory = machine.memory;
+        let mut dir = root.join(path.trim_start_matches('/'));
+        loop {
+            // cpu.max: "max 100000" (no limit) or "400000 100000" (4 cores).
+            if let Ok(s) = std::fs::read_to_string(dir.join("cpu.max")) {
+                let mut it = s.split_whitespace();
+                if let (Some(Ok(quota)), Some(Ok(period))) = (
+                    it.next().map(str::parse::<f64>),
+                    it.next().map(str::parse::<f64>),
+                ) && period > 0.0
+                {
+                    cores = cores.min(quota / period);
+                }
+            }
+            // memory.max: "max" or a number of bytes.
+            if let Ok(Ok(max)) =
+                std::fs::read_to_string(dir.join("memory.max")).map(|s| s.trim().parse::<u64>())
+            {
+                memory = memory.min(max);
+            }
+            if dir == root || !dir.pop() || !dir.starts_with(root) {
+                break;
+            }
+        }
+        Budget {
+            cores,
+            memory: (memory as f64 * Budget::MEMORY_SHARE) as u64,
+        }
+    }
+}
+
+fn meminfo_total() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib: u64 = s
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kib * 1024)
+}
+
 /// A job waiting to start, as admission sees it.
 #[derive(Debug, Clone)]
 pub struct Candidate<'a> {
@@ -156,9 +228,14 @@ impl Admission {
         })
     }
 
-    /// Starts a new round of offers (one claim).
+    /// Starts a new round of offers (one claim). Anything admitted in an
+    /// earlier round but never started (the claim failed, or the job
+    /// couldn't start) is given back first.
     pub fn round(&mut self) {
         self.holding = false;
+        for charge in std::mem::take(&mut self.admitted) {
+            self.give_back(&charge);
+        }
     }
 
     /// Whether `c` may start now. If it may, its expected needs are counted
@@ -422,6 +499,31 @@ mod tests {
         // back 3 here, leaving 1 core counted for a job that holds 3.)
         a.ended(1, None);
         assert_eq!(a.in_use().cores, 3.0);
+    }
+
+    #[test]
+    fn the_budget_is_the_tightest_limit_of_the_cgroup_and_its_parents() {
+        let root = std::env::temp_dir().join(format!("rae-fake-cgroup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let leaf = root.join("user.slice/app.slice/run.scope");
+        std::fs::create_dir_all(&leaf).unwrap();
+        // The slice allows 6 cores; the scope 4 cores and 3 GiB.
+        std::fs::write(root.join("user.slice/cpu.max"), "600000 100000\n").unwrap();
+        std::fs::write(root.join("user.slice/memory.max"), "max\n").unwrap();
+        std::fs::write(leaf.join("cpu.max"), "400000 100000\n").unwrap();
+        std::fs::write(leaf.join("memory.max"), format!("{}\n", 3000 * MIB)).unwrap();
+        let machine = Budget {
+            cores: 12.0,
+            memory: 12000 * MIB,
+        };
+        let b = Budget::from_cgroups(&root, "/user.slice/app.slice/run.scope", machine);
+        assert_eq!(b.cores, 4.0);
+        assert_eq!(b.memory, 2700 * MIB, "90 % of 3000 MiB");
+        // No limits anywhere: the whole machine.
+        let none = Budget::from_cgroups(&root, "/user.slice/app.slice", machine);
+        assert_eq!(none.cores, 6.0, "the slice's limit still applies");
+        assert_eq!(none.memory, 10800 * MIB);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

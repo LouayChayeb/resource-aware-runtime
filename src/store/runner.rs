@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::StoreResult;
 use super::queue::{JobOutput, JobQueue};
+use crate::exec::admission::{Admission, Needs};
 use crate::exec::job::{JobId, JobReport, Outcome, Requirements};
 use crate::exec::pool::WorkerPool;
 
@@ -102,18 +103,30 @@ pub fn serve_queue(
     exit_when_empty: bool,
     on_report: &mut dyn FnMut(&JobReport),
 ) -> StoreResult<RunnerStats> {
-    serve_queue_with(
-        queue,
-        pool,
+    let options = ServeOptions {
         in_flight,
-        stop,
         exit_when_empty,
-        on_report,
-        None,
-    )
+        wake: None,
+        admission: None,
+    };
+    serve_queue_with(queue, pool, stop, on_report, options)
 }
 
-/// Like `serve_queue`; `wake` ends an idle wait early (see `Wake`).
+/// How `serve_queue_with` runs.
+pub struct ServeOptions<'a> {
+    /// At most this many jobs claimed at once (with admission: a ceiling).
+    pub in_flight: usize,
+    /// Return once nothing is left to claim (a batch), instead of waiting
+    /// for more (a service).
+    pub exit_when_empty: bool,
+    /// Ends an idle wait early (see `Wake`).
+    pub wake: Option<&'a Wake>,
+    /// Claim only jobs whose expected needs fit in what is free (see
+    /// `exec::admission`); `None`: as many as `in_flight` allows.
+    pub admission: Option<Admission>,
+}
+
+/// Like `serve_queue`, with every option.
 ///
 /// Idle, the runner waits 20 ms between looks, doubling to 320 ms: an idle
 /// service then costs the database a few queries a second instead of ~50.
@@ -123,12 +136,16 @@ pub fn serve_queue(
 pub fn serve_queue_with(
     queue: &dyn JobQueue,
     pool: &mut WorkerPool,
-    in_flight: usize,
     stop: &dyn Fn() -> bool,
-    exit_when_empty: bool,
     on_report: &mut dyn FnMut(&JobReport),
-    wake: Option<&Wake>,
+    options: ServeOptions,
 ) -> StoreResult<RunnerStats> {
+    let ServeOptions {
+        in_flight,
+        exit_when_empty,
+        wake,
+        admission,
+    } = options;
     let mut runner = Runner {
         queue,
         pool,
@@ -137,6 +154,7 @@ pub fn serve_queue_with(
         on_report,
         stats: RunnerStats::default(),
         running: HashMap::new(),
+        admission,
         unsaved: Vec::new(),
         last_recover: None,
         last_heartbeat: Instant::now(),
@@ -227,6 +245,8 @@ struct Runner<'a> {
     stats: RunnerStats,
     /// Pool job id -> queue job id.
     running: HashMap<JobId, i64>,
+    /// Resource-aware admission; `None`: claim as many as there are slots.
+    admission: Option<Admission>,
     /// Finished, not yet saved (oldest first).
     unsaved: Vec<Unsaved>,
     last_recover: Option<Instant>,
@@ -259,7 +279,17 @@ impl Runner<'_> {
         }
         // Results are saved before more jobs are claimed.
         if !stopping && self.unsaved.is_empty() && self.running.len() < self.in_flight {
-            for job in self.queue.claim(self.in_flight - self.running.len())? {
+            let slots = self.in_flight - self.running.len();
+            let claimed = match self.admission.as_mut() {
+                // Only jobs whose expected needs fit in what is free.
+                Some(admission) => {
+                    admission.round();
+                    self.queue
+                        .claim_fitting(slots, &mut |c| admission.fits(c))?
+                }
+                None => self.queue.claim(slots)?,
+            };
+            for job in claimed {
                 let name = format!("{} (attempt {})", job.name, job.attempt);
                 match self.pool.submit_process(
                     name,
@@ -269,6 +299,9 @@ impl Runner<'_> {
                 ) {
                     Ok(pool_id) => {
                         self.running.insert(pool_id, job.id);
+                        if let Some(admission) = self.admission.as_mut() {
+                            admission.started(pool_id, &job.name);
+                        }
                     }
                     // Hand it back as a failed attempt, so it is retried
                     // instead of staying "running" with nobody on it.
@@ -327,6 +360,14 @@ impl Runner<'_> {
             let Some(queue_id) = self.running.remove(&report.id) else {
                 continue;
             };
+            // What it really used teaches admission what this name needs.
+            if let Some(admission) = self.admission.as_mut() {
+                let used = report
+                    .process
+                    .as_ref()
+                    .map(|p| Needs::measured(p.user_cpu + p.system_cpu, p.wall, p.max_rss));
+                admission.ended(report.id, used);
+            }
             // A cancelled job is reported like a failure to the queue, which
             // turns it into `cancelled` (not a retry) because the cancel flag
             // is set.

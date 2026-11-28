@@ -26,6 +26,7 @@ fn config(name: &str) -> ServiceConfig {
         max_queued: None,
         job_limits: Default::default(),
         groups: Default::default(),
+        admission: None,
     }
 }
 
@@ -201,6 +202,7 @@ fn two_services_share_one_postgres_queue() {
         max_queued: None,
         job_limits: Default::default(),
         groups: Default::default(),
+        admission: None,
     };
     let a = match Service::start(pg("127.0.0.1:0")) {
         Ok(s) => s,
@@ -1273,4 +1275,51 @@ fn two_raeds_on_one_queue_queue_each_scheduled_run_once() {
         (3..=elapsed.floor() as usize + 1).contains(&ticks),
         "{ticks} jobs in {elapsed:.1} s"
     );
+}
+
+/// Most jobs seen running at once while 5 jobs holding 60 MiB each for
+/// 0.4 s run under resource-aware admission with `budget_mib` of memory.
+fn most_running_with_memory_budget(budget_mib: u64) -> usize {
+    use runtime::exec::admission::Budget;
+    let cfg = ServiceConfig {
+        workers: 4,
+        admission: Some(Budget {
+            cores: 8.0,
+            memory: budget_mib << 20,
+        }),
+        ..config(&format!("aware-{budget_mib}"))
+    };
+    let service = Service::start(cfg).unwrap();
+    let addr = service.addr();
+    let job = serde_json::json!({
+        "name": "holds 60 MiB",
+        "program": env!("CARGO_BIN_EXE_hog"),
+        "args": ["--mem", "60", "--sleep-ms", "400"],
+    })
+    .to_string();
+    for _ in 0..5 {
+        assert_eq!(post(addr, "/jobs", &job).unwrap().0, "HTTP/1.1 201 Created");
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut most = 0;
+    loop {
+        let all = jobs(&service);
+        most = most.max(all.iter().filter(|j| j.state == "running").count());
+        if all.iter().all(|j| j.state == "done") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{all:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    service.stop();
+    service.wait().unwrap();
+    most
+}
+
+#[test]
+fn resource_aware_admission_runs_only_what_fits_in_memory() {
+    // The first run of a never-seen name runs alone and is measured
+    // (~60 MiB). Then: two don't fit in 100 MiB, four fit in 1000 MiB.
+    assert_eq!(most_running_with_memory_budget(100), 1);
+    assert!(most_running_with_memory_budget(1000) >= 2);
 }
