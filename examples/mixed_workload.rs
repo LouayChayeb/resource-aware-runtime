@@ -1,6 +1,6 @@
 //! A mixed workload for a running raed, and a report of how it went.
 //!
-//!   cargo run --release --example mixed_workload -- 127.0.0.1:7878 [SCALE]
+//!   cargo run --release --example mixed_workload -- 127.0.0.1:7878 [SCALE [surprise]]
 //!
 //! Submits, all at once and in a fixed shuffled order, jobs of four kinds
 //! (`hog` must be built: cargo build --release):
@@ -66,26 +66,40 @@ fn main() {
     let scale: usize = args
         .get(1)
         .map_or(1, |s| s.parse().expect("SCALE must be a number"));
+    // "surprise": the bigmem jobs are replaced by 10 "report" jobs holding a
+    // random 100-1100 MiB each, so their name's history predicts badly.
+    let surprise = args.get(2).is_some_and(|m| m == "surprise");
     let hog = Path::new("target/release/hog")
         .canonicalize()
         .expect("build hog first: cargo build --release");
 
     // Every job of every kind, shuffled the same way every time.
-    let mut jobs: Vec<&Kind> = KINDS
-        .iter()
-        .flat_map(|k| std::iter::repeat_n(k, k.count * scale))
-        .collect();
     let mut rng = SplitMix64::new(42);
+    let mut jobs: Vec<(&str, Vec<String>)> = KINDS
+        .iter()
+        .filter(|k| !(surprise && k.name == "bigmem"))
+        .flat_map(|k| {
+            let args: Vec<String> = k.args.iter().map(|a| a.to_string()).collect();
+            std::iter::repeat_n((k.name, args), k.count * scale)
+        })
+        .collect();
+    if surprise {
+        for _ in 0..10 * scale {
+            let mib = (100 + rng.below(1001)).to_string();
+            let args = ["--mem", mib.as_str(), "--sleep-ms", "2000"];
+            jobs.push(("report", args.iter().map(|a| a.to_string()).collect()));
+        }
+    }
     for i in (1..jobs.len()).rev() {
         jobs.swap(i, rng.below(i as u64 + 1) as usize);
     }
 
     let start = Instant::now();
-    for kind in &jobs {
+    for (name, args) in &jobs {
         let body = serde_json::json!({
-            "name": kind.name,
+            "name": name,
             "program": hog,
-            "args": kind.args,
+            "args": args,
         });
         let (status, answer) = post(addr, "/jobs", &body.to_string()).expect("raed reachable");
         assert!(status.contains("201"), "{status}: {answer}");

@@ -25,7 +25,10 @@
 //!                                            memory (learned per job name) fit in what is
 //!                                            free; --workers becomes a ceiling. The budget
 //!                                            is this process's cgroup limits (or the whole
-//!                                            machine), 90 % of the memory, unless given
+//!                                            machine), 90 % of the memory, unless given.
+//!                                            It also watches real memory use and memory
+//!                                            pressure (PSI) and starts nothing while
+//!                                            memory stalls (--no-brake: predictions only)
 //!         [--token TOKEN]                    require `Authorization: Bearer TOKEN` on /jobs
 //!                                            (or set RAE_TOKEN, which `ps` can't show)
 //!
@@ -128,6 +131,7 @@ fn main() {
             n => Some(n),
         },
         groups: groups(&args),
+        admission_brake: !args.iter().any(|a| a == "--no-brake"),
         admission: args.iter().any(|a| a == "--aware").then(|| {
             let detected = Budget::detect();
             Budget {
@@ -169,10 +173,15 @@ fn main() {
     );
     match config.admission {
         Some(b) => println!(
-            "raed: resource-aware admission, budget {:.1} cores, {} MiB (workers: at most {})",
+            "raed: resource-aware admission, budget {:.1} cores, {} MiB (workers: at most {}){}",
             b.cores,
             b.memory >> 20,
-            config.workers
+            config.workers,
+            if config.admission_brake {
+                ", memory brake on"
+            } else {
+                ""
+            }
         ),
         None => println!("raed: {} jobs at a time", config.workers),
     }

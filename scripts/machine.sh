@@ -3,6 +3,7 @@
 #
 #   ./scripts/machine.sh [WORKERS] [extra raed flags...]
 #   CPUS=4 MEM=3G ./scripts/machine.sh 8
+#   WORKLOAD=surprise ./scripts/machine.sh 32 --aware   (memory hard to predict)
 #
 # The machine is a cgroup (systemd scope): CPUS cores of CPU time, MEM of
 # RAM and no swap. raed and every job it starts live inside it, so an
@@ -40,7 +41,7 @@ cpu_usec() { awk '/^usage_usec/ {print $2}' "$CG/cpu.stat"; }
 
 cpu0=$(cpu_usec)
 t0=$(date +%s%N)
-if ! ./target/release/examples/mixed_workload "127.0.0.1:$PORT"; then
+if ! ./target/release/examples/mixed_workload "127.0.0.1:$PORT" 1 ${WORKLOAD:-}; then
     echo "the workload failed: raed $(kill -0 "$RAED" 2>/dev/null && echo "is still running" || echo "is gone")"
     tail -5 "$DATA/raed.log"
     ooms=$(cat "$CG/memory.events" 2>/dev/null | awk '/^oom_kill / {print $2}')

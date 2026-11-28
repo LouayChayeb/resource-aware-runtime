@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::exec::admission::{Admission as ResourceAdmission, Budget};
+use crate::exec::admission::{Admission as ResourceAdmission, Budget, CgroupGauge};
 use crate::exec::job::Priority;
 use crate::exec::pool::{MetricsHandle, WorkerPool};
 use crate::isolation::cgroup::CgroupLimits;
@@ -91,6 +91,9 @@ pub struct ServiceConfig {
     /// budget. `workers` is then only a ceiling. `None`: `workers` jobs at
     /// a time, whatever they need.
     pub admission: Option<Budget>,
+    /// With admission: also watch the cgroup's real memory use and memory
+    /// pressure (PSI), and start nothing while memory stalls.
+    pub admission_brake: bool,
     /// With a token, every `/jobs` request must send `Authorization: Bearer
     /// <token>`. Without one, raed only answers requests addressed to this
     /// machine (`Host: localhost`, `127.0.0.1` or `[::1]`) and refuses to
@@ -320,7 +323,13 @@ impl Service {
             // Measured: about 1 ms of idle per job per worker (20 % slower on
             // 1 ms jobs, ~0.1 % on 1 s jobs).
             let in_flight = config.workers;
-            let admission = config.admission;
+            let admission = config.admission.map(|budget| {
+                let admission = ResourceAdmission::new(budget);
+                match CgroupGauge::own().filter(|_| config.admission_brake) {
+                    Some(gauge) => admission.with_gauge(Box::new(gauge)),
+                    None => admission,
+                }
+            });
             thread::Builder::new()
                 .name("runner".into())
                 .spawn(move || {
@@ -328,7 +337,7 @@ impl Service {
                         in_flight,
                         exit_when_empty: false,
                         wake: Some(&wake),
-                        admission: admission.map(ResourceAdmission::new),
+                        admission,
                     };
                     let stats = serve_queue_with(
                         &*queue,

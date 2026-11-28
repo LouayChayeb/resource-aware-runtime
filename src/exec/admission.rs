@@ -165,6 +165,84 @@ fn meminfo_total() -> Option<u64> {
     Some(kib * 1024)
 }
 
+/// What is really happening, as opposed to what was predicted.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Reading {
+    /// Memory the cgroup uses now (raed and every job in it).
+    pub memory_used: Option<u64>,
+    /// Share of the time (0–100) since the last reading that some task was
+    /// stalled waiting for memory (PSI "some").
+    pub memory_stall_pct: Option<f64>,
+}
+
+/// A source of readings. The real one reads a cgroup; tests use fakes.
+pub trait Gauge: Send + std::fmt::Debug {
+    fn read(&mut self) -> Reading;
+}
+
+/// Reads `memory.current` and `memory.pressure` of a cgroup directory.
+#[derive(Debug)]
+pub struct CgroupGauge {
+    dir: std::path::PathBuf,
+    /// The last PSI total (microseconds stalled) and when it was read.
+    last: Option<(std::time::Instant, u64)>,
+}
+
+impl CgroupGauge {
+    /// The cgroup this process runs in, if its files can be read.
+    pub fn own() -> Option<CgroupGauge> {
+        let path = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let path = path.lines().find_map(|l| l.strip_prefix("0::"))?;
+        let dir = std::path::Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+        dir.join("memory.current")
+            .exists()
+            .then_some(CgroupGauge { dir, last: None })
+    }
+
+    pub fn at(dir: impl Into<std::path::PathBuf>) -> CgroupGauge {
+        CgroupGauge {
+            dir: dir.into(),
+            last: None,
+        }
+    }
+}
+
+impl Gauge for CgroupGauge {
+    fn read(&mut self) -> Reading {
+        let memory_used = std::fs::read_to_string(self.dir.join("memory.current"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        // "some avg10=0.00 avg60=0.00 avg300=0.00 total=123456": the total
+        // only grows; its growth over the time since the last reading is the
+        // stall share now (avg10 would lag by seconds).
+        let total: Option<u64> = std::fs::read_to_string(self.dir.join("memory.pressure"))
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("some"))?
+                    .split_whitespace()
+                    .find_map(|f| f.strip_prefix("total="))?
+                    .parse()
+                    .ok()
+            });
+        let now = std::time::Instant::now();
+        let memory_stall_pct = match (total, self.last) {
+            (Some(total), Some((then, before))) => {
+                let elapsed = now.duration_since(then).as_micros().max(1) as f64;
+                Some(total.saturating_sub(before) as f64 * 100.0 / elapsed)
+            }
+            _ => None,
+        };
+        if let Some(total) = total {
+            self.last = Some((now, total));
+        }
+        Reading {
+            memory_used,
+            memory_stall_pct,
+        }
+    }
+}
+
 /// A job waiting to start, as admission sees it.
 #[derive(Debug, Clone)]
 pub struct Candidate<'a> {
@@ -192,7 +270,20 @@ pub struct Admission {
     holding: bool,
     /// Never-seen names with a run admitted or running.
     probing: HashMap<String, usize>,
+    /// What is really used, read every `READ_EVERY` (see `with_gauge`).
+    gauge: Option<Box<dyn Gauge>>,
+    reading: Reading,
+    last_read: Option<std::time::Instant>,
+    /// Memory charged to jobs admitted since the last reading: they may not
+    /// show in it yet.
+    recent_memory: u64,
+    /// Above this memory stall share, nothing new starts.
+    pub stall_limit_pct: f64,
 }
+
+/// How often the gauge is read. Claims can be milliseconds apart; a stall
+/// measured over a few milliseconds says little.
+const READ_EVERY: Duration = Duration::from_millis(250);
 
 /// What an admitted job was counted as using: exactly this is given back
 /// when it ends, even if the prediction for its name changed meanwhile.
@@ -215,7 +306,39 @@ impl Admission {
             in_use: Needs::ZERO,
             holding: false,
             probing: HashMap::new(),
+            gauge: None,
+            reading: Reading::default(),
+            last_read: None,
+            recent_memory: 0,
+            stall_limit_pct: 5.0,
         }
+    }
+
+    /// Also checks what is really happening, not only what was predicted:
+    /// free memory is at most the budget minus what the gauge says is used,
+    /// and while memory stalls exceed `stall_limit_pct`, nothing starts.
+    pub fn with_gauge(mut self, gauge: Box<dyn Gauge>) -> Admission {
+        self.gauge = Some(gauge);
+        self
+    }
+
+    /// Whether memory pressure stops all starts now.
+    pub fn braking(&self) -> bool {
+        self.reading
+            .memory_stall_pct
+            .is_some_and(|pct| pct > self.stall_limit_pct)
+    }
+
+    fn read_gauge(&mut self) {
+        let Some(gauge) = self.gauge.as_mut() else {
+            return;
+        };
+        if self.last_read.is_some_and(|t| t.elapsed() < READ_EVERY) {
+            return;
+        }
+        self.reading = gauge.read();
+        self.last_read = Some(std::time::Instant::now());
+        self.recent_memory = 0;
     }
 
     /// Expected needs of a run of `name`. A job bigger than the whole
@@ -236,13 +359,14 @@ impl Admission {
         for charge in std::mem::take(&mut self.admitted) {
             self.give_back(&charge);
         }
+        self.read_gauge();
     }
 
     /// Whether `c` may start now. If it may, its expected needs are counted
     /// as in use until [`Admission::ended`] (or [`Admission::declined`] if
     /// it doesn't start after all).
     pub fn fits(&mut self, c: &Candidate) -> bool {
-        if self.holding {
+        if self.holding || self.braking() {
             return false;
         }
         let Some(need) = self.expected(c.name) else {
@@ -260,11 +384,18 @@ impl Admission {
             return true;
         };
         let free_cores = self.budget.cores - self.in_use.cores;
-        let free_memory = self.budget.memory.saturating_sub(self.in_use.memory);
+        let mut free_memory = self.budget.memory.saturating_sub(self.in_use.memory);
+        // Jobs may use more than predicted: never count on memory the gauge
+        // says is in use (plus what was just admitted and may not show yet).
+        if let Some(used) = self.reading.memory_used {
+            free_memory =
+                free_memory.min(self.budget.memory.saturating_sub(used + self.recent_memory));
+        }
         // A little slack on CPU: predictions are rounded measurements.
         if need.cores <= free_cores + 0.05 && need.memory <= free_memory {
             self.in_use.cores += need.cores;
             self.in_use.memory += need.memory;
+            self.recent_memory += need.memory;
             self.admitted.push(Charge {
                 name: c.name.to_string(),
                 need,
@@ -524,6 +655,83 @@ mod tests {
         assert_eq!(none.cores, 6.0, "the slice's limit still applies");
         assert_eq!(none.memory, 10800 * MIB);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[derive(Debug)]
+    struct Fake(Reading);
+    impl Gauge for Fake {
+        fn read(&mut self) -> Reading {
+            self.0
+        }
+    }
+
+    fn with_reading(reading: Reading) -> Admission {
+        learned(
+            Budget {
+                cores: 8.0,
+                memory: 1000 * MIB,
+            },
+            &[("job", needs(0.5, 100))],
+        )
+        .with_gauge(Box::new(Fake(reading)))
+    }
+
+    #[test]
+    fn memory_pressure_stops_every_start() {
+        let mut stalled = with_reading(Reading {
+            memory_used: Some(0),
+            memory_stall_pct: Some(20.0),
+        });
+        stalled.round();
+        assert!(stalled.braking());
+        assert!(!stalled.fits(&waiting("job", 0)));
+        assert!(!stalled.fits(&waiting("never seen", 0)), "probes too");
+        let mut calm = with_reading(Reading {
+            memory_used: Some(0),
+            memory_stall_pct: Some(1.0),
+        });
+        calm.round();
+        assert!(calm.fits(&waiting("job", 0)));
+    }
+
+    #[test]
+    fn memory_really_in_use_counts_even_when_predictions_say_it_is_free() {
+        // Predictions: nothing running. Reality: 800 MiB used of 1000.
+        let mut a = with_reading(Reading {
+            memory_used: Some(800 * MIB),
+            memory_stall_pct: None,
+        });
+        a.round();
+        assert!(a.fits(&waiting("job", 0)), "100 of the 200 really free");
+        assert!(a.fits(&waiting("job", 0)), "the other 100");
+        assert!(
+            !a.fits(&waiting("job", 0)),
+            "just admitted jobs count before they show in the reading"
+        );
+    }
+
+    #[test]
+    fn the_cgroup_gauge_reads_memory_and_the_stall_share_since_last_time() {
+        let dir = std::env::temp_dir().join(format!("rae-fake-gauge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pressure = |total: u64| {
+            format!(
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total={total}\n\
+                 full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+            )
+        };
+        std::fs::write(dir.join("memory.current"), "123456789\n").unwrap();
+        std::fs::write(dir.join("memory.pressure"), pressure(1_000_000)).unwrap();
+        let mut g = CgroupGauge::at(&dir);
+        let first = g.read();
+        assert_eq!(first.memory_used, Some(123_456_789));
+        assert_eq!(first.memory_stall_pct, None, "no earlier total to compare");
+        std::thread::sleep(Duration::from_millis(200));
+        // 100 ms of stall within ~200 ms: about 50 %.
+        std::fs::write(dir.join("memory.pressure"), pressure(1_100_000)).unwrap();
+        let pct = g.read().memory_stall_pct.unwrap();
+        assert!((25.0..=55.0).contains(&pct), "{pct}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -27,6 +27,7 @@ fn config(name: &str) -> ServiceConfig {
         job_limits: Default::default(),
         groups: Default::default(),
         admission: None,
+        admission_brake: false,
     }
 }
 
@@ -203,6 +204,7 @@ fn two_services_share_one_postgres_queue() {
         job_limits: Default::default(),
         groups: Default::default(),
         admission: None,
+        admission_brake: false,
     };
     let a = match Service::start(pg("127.0.0.1:0")) {
         Ok(s) => s,
