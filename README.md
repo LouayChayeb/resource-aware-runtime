@@ -11,10 +11,10 @@ Built on Linux (Ubuntu under WSL2). Concepts behind each part: [docs/LEARN.md](d
 
 | Promise | How |
 |---|---|
-| **Use the machine fully, without overloading it** | A fixed pool of workers; a bounded queue that pushes back or refuses when full; a memory budget jobs reserve from; swappable schedulers (FIFO, skip-ahead, priority with aging); a work-stealing pool for jobs that spawn jobs. |
-| **One bad job never hurts the others** | Panics are caught per job; process jobs run under memory, CPU-time and wall-clock limits, optionally in their own cgroup; jobs can be cancelled; the service needs a token to be exposed and only answers local requests without one. |
-| **An accepted job is never lost** | Jobs are written to SQLite or PostgreSQL before `raed` answers; a crashed runner's jobs are recovered; on PostgreSQL several `raed`s share one queue with leases and fencing; retries back off exponentially with jitter; idempotency keys make resubmitting safe. |
-| **Always know what happened** | Per-job CPU time, memory, wait and run time; every attempt in a history database; live Prometheus metrics and a Grafana dashboard; a web page showing every job's state. |
+| **Use the machine fully, without overloading it** | A fixed pool of workers; a bounded queue that pushes back or refuses when full; a memory budget jobs reserve from; swappable schedulers (FIFO, skip-ahead, priority with aging); a work-stealing pool for jobs that spawn jobs; in `raed`, priorities without starvation, concurrency groups for scarce resources (`--group gpu=1`) and a queue limit that answers 503. |
+| **One bad job never hurts the others** | Panics are caught per job; process jobs run under memory, CPU-time and wall-clock limits, optionally in their own cgroup, with service-wide defaults and ceilings; jobs can be cancelled; slow HTTP clients are cut off; the service needs a token to be exposed and only answers local requests without one. |
+| **An accepted job is never lost** | Jobs are written to SQLite or PostgreSQL before `raed` answers; a crashed runner's jobs are recovered; on PostgreSQL several `raed`s share one queue with leases and fencing; a database outage is waited out, results kept until they can be saved; retries back off exponentially with jitter; idempotency keys make resubmitting safe. |
+| **Always know what happened** | Per-job CPU time, memory, wait and run time, and what each job printed; every attempt in a history database; live Prometheus metrics (jobs, queue states, API requests) and a Grafana dashboard; a web page showing every job's state. |
 
 Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (`after`).
 
@@ -29,6 +29,8 @@ Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (
 | This crate's allocator as the global allocator | about equal to glibc at 8 workers |
 | A `Release` weakened to `Relaxed` in the lock-free queue | passed the stress test 3/3, caught at once by loom |
 | Idle `raed` holding one delayed job, CPU over 2 s | 2,050 ms before the polling fix, 60 ms after |
+| 6 runners racing for a concurrency group of 2 (PostgreSQL) | never more than 2; 10–12 at once without the advisory lock |
+| PostgreSQL restarted under a running `raed` (12 jobs) | all done, one attempt each, no history record lost |
 
 ## Honest limits
 
@@ -37,6 +39,9 @@ Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (
 - **Thread jobs can't be limited or killed** from outside; only process jobs get hard limits and cancellation.
 - **SQLite means one machine.** Recovery there checks process ids, which the OS eventually reuses.
 - **`raed` claims only as many jobs as it has workers**, so "running" is true; the price is about 1 ms of idle per job per worker.
+- **The queue limit is soft**: submissions arriving at the same moment can each see room, so the queue can overshoot it by a few.
+- **Groups are configured per `raed`.** Every `raed` sharing a PostgreSQL queue must get the same `--group` limits; a `raed` that doesn't know a group leaves its jobs alone.
+- **A history write is retried once.** During a long outage of the history database, reports of jobs that finish are lost (the queue still records how each job ended).
 
 ## Layout
 
