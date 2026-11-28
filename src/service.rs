@@ -36,7 +36,7 @@ use crate::store::pg_queue::PgQueue;
 use crate::store::postgres::PgStore;
 use crate::store::queue::{
     Backoff, CancelOutcome, DurableQueue, EnqueueOptions, JobQueue, ListFilter, ProcessSpec,
-    QueueEntry,
+    QueueEntry, RetryOutcome,
 };
 use crate::store::runner::{RunnerStats, serve_queue};
 use crate::store::sqlite::SqliteStore;
@@ -406,18 +406,21 @@ fn route(
         ("GET", "/metrics") => Ok(metrics_route(req, metrics)),
         ("GET", "/health") if stopping => Ok(Response::text(503, "stopping\n")),
         ("GET", "/health") => Ok(Response::text(200, "ok\n")),
-        ("POST", "/jobs") if stopping => {
-            Ok(Response::text(503, "shutting down, not accepting jobs\n"))
-        }
+        ("POST", _) if stopping => Ok(Response::text(503, "shutting down, not accepting jobs\n")),
         // A browser lets any web page send a "simple" POST (text/plain,
         // form data) to 127.0.0.1 without asking. Demanding JSON makes the
         // browser ask first (a CORS preflight), which raed never grants, so
-        // other sites can't submit jobs through your browser.
-        ("POST", "/jobs") if !req.is_json() => Ok(Response::text(
+        // other sites can't submit (or retry) jobs through your browser.
+        ("POST", _) if !req.is_json() => Ok(Response::text(
             415,
-            "send the job as JSON (Content-Type: application/json)\n",
+            "send JSON (Content-Type: application/json)\n",
         )),
         ("POST", "/jobs") => submit(req, queue, max_queued),
+        ("POST", _) if path.starts_with("/jobs/") && path.ends_with("/retry") => retry(
+            &path["/jobs/".len()..path.len() - "/retry".len()],
+            queue,
+            max_queued,
+        ),
         ("GET", "/jobs") => list_jobs(query, queue),
         ("GET", "/jobs/counts") => queue.counts().map(|counts| {
             Response::json(200, &counts.into_iter().collect::<BTreeMap<String, u64>>())
@@ -593,15 +596,8 @@ fn submit(req: &Request, queue: &dyn JobQueue, max_queued: Option<u64>) -> Store
         }
     }
     // Checked last, so a broken request gets its 400 even when full.
-    if let Some(max) = max_queued {
-        let waiting = queue.queued()?;
-        if waiting >= max {
-            return Ok(Response::text(
-                503,
-                format!("queue full: {waiting} jobs waiting (limit {max}), try again later\n"),
-            )
-            .retry_after(QUEUE_FULL_RETRY_SECS));
-        }
+    if let Some(full) = queue_full(queue, max_queued)? {
+        return Ok(full);
     }
     let spec = ProcessSpec {
         program: job.program,
@@ -621,6 +617,52 @@ fn submit(req: &Request, queue: &dyn JobQueue, max_queued: Option<u64>) -> Store
     }
     let status = if done.created { 201 } else { 200 };
     Ok(Response::json(status, &Created { id: done.id }))
+}
+
+/// The 503 to send instead of queueing a job, if `max_queued` are waiting.
+fn queue_full(queue: &dyn JobQueue, max_queued: Option<u64>) -> StoreResult<Option<Response>> {
+    let Some(max) = max_queued else {
+        return Ok(None);
+    };
+    let waiting = queue.queued()?;
+    Ok((waiting >= max).then(|| {
+        Response::text(
+            503,
+            format!("queue full: {waiting} jobs waiting (limit {max}), try again later\n"),
+        )
+        .retry_after(QUEUE_FULL_RETRY_SECS)
+    }))
+}
+
+/// `POST /jobs/{id}/retry`: runs a failed or cancelled job again as a new
+/// job. 201 and the new id; 409 if the job is queued, running or done; 404
+/// if there is no such job. The old job keeps its error and output.
+fn retry(id: &str, queue: &dyn JobQueue, max_queued: Option<u64>) -> StoreResult<Response> {
+    let Ok(id) = id.parse::<i64>() else {
+        return Ok(Response::text(400, "job id must be a number\n"));
+    };
+    if let Some(full) = queue_full(queue, max_queued)? {
+        return Ok(full);
+    }
+    #[derive(Serialize)]
+    struct Created {
+        id: i64,
+        retry_of: i64,
+    }
+    Ok(match queue.retry(id)? {
+        RetryOutcome::Queued(new) => Response::json(
+            201,
+            &Created {
+                id: new,
+                retry_of: id,
+            },
+        ),
+        RetryOutcome::NotRetryable(state) => Response::text(
+            409,
+            format!("job {id} is {state}; only failed or cancelled jobs can be retried\n"),
+        ),
+        RetryOutcome::NotFound => Response::not_found(),
+    })
 }
 
 /// `DELETE /jobs/{id}`:

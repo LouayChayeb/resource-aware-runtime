@@ -874,3 +874,62 @@ fn a_full_queue_refuses_new_jobs_until_there_is_room() {
     service.stop();
     service.wait().unwrap();
 }
+
+#[test]
+fn a_failed_job_can_be_retried_over_http() {
+    let service = Service::start(config("retry")).unwrap();
+    let addr = service.addr();
+    let (_, body) = post(
+        addr,
+        "/jobs",
+        r#"{"name":"flaky","program":"sh","args":["-c","exit 3"]}"#,
+    )
+    .unwrap();
+    let old = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    wait_until_settled(&service);
+
+    let (status, body) = post(addr, &format!("/jobs/{old}/retry"), "").unwrap();
+    assert_eq!(status, "HTTP/1.1 201 Created", "{body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created["retry_of"], old);
+    let new = created["id"].as_i64().unwrap();
+    assert_ne!(new, old);
+
+    let all = wait_until_settled(&service);
+    let job = |id: i64| all.iter().find(|j| j.id == id).unwrap();
+    assert_eq!(
+        (job(new).name.as_str(), job(new).state.as_str()),
+        ("flaky", "failed")
+    );
+    assert_eq!(job(new).attempts, 2, "a fresh set of attempts, both used");
+    assert_eq!(job(old).attempts, 2, "the old job is untouched");
+
+    let (_, body) = post(addr, "/jobs", r#"{"name":"fine","program":"true"}"#).unwrap();
+    let fine = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    wait_until_settled(&service);
+    let (status, body) = post(addr, &format!("/jobs/{fine}/retry"), "").unwrap();
+    assert_eq!(status, "HTTP/1.1 409 Conflict");
+    assert!(body.contains("is done"), "{body}");
+    assert_eq!(
+        post(addr, "/jobs/999/retry", "").unwrap().0,
+        "HTTP/1.1 404 Not Found"
+    );
+    // Like POST /jobs: other web sites can't trigger it with a form.
+    let host = format!("Host: {addr}\r\n");
+    let form = raw_request(
+        addr,
+        "POST",
+        &format!("/jobs/{old}/retry"),
+        &format!("{host}Content-Type: text/plain\r\n"),
+        "",
+    );
+    service.stop();
+    service.wait().unwrap();
+    // raw_request adds its own JSON Content-Type after ours; the server reads
+    // the first one it finds, text/plain.
+    assert!(form.starts_with("HTTP/1.1 415"), "{form}");
+}

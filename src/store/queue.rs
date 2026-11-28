@@ -33,7 +33,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::StoreResult;
 use crate::exec::job::Priority;
@@ -152,6 +152,12 @@ pub trait JobQueue: Send + Sync {
     fn cancel(&self, id: i64) -> StoreResult<CancelOutcome>;
     /// Which of `ids` (jobs this runner is running) someone asked to cancel.
     fn cancel_requested(&self, ids: &[i64]) -> StoreResult<Vec<i64>>;
+    /// Runs a failed or cancelled job again, as a new job (copied in one
+    /// statement, so a job that changes meanwhile can't be half-copied). The
+    /// old job stays as it was, so its error and output are kept. Its
+    /// dependencies and idempotency key are not copied: the jobs it waited
+    /// for have finished, and the key still means the old job.
+    fn retry(&self, id: i64) -> StoreResult<RetryOutcome>;
     /// Saves what the job's attempt printed and used. Only the runner that
     /// still owns the job may (the same fencing as `complete`): `false` if it
     /// was taken over meanwhile.
@@ -228,6 +234,37 @@ impl CancelOutcome {
         })
     }
 }
+
+/// What `JobQueue::retry` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryOutcome {
+    /// A new job with the same name, program, arguments, limits and
+    /// priority was queued; this is its id.
+    Queued(i64),
+    /// The job is in this state (queued, running, done), so there is nothing
+    /// to retry.
+    NotRetryable(String),
+    NotFound,
+}
+
+impl RetryOutcome {
+    /// Like `CancelOutcome::from_update`: `None` means nothing was inserted.
+    pub(crate) fn from_insert(
+        new_id: Option<i64>,
+        lookup: impl FnOnce() -> StoreResult<Option<QueueEntry>>,
+    ) -> StoreResult<Self> {
+        Ok(match new_id {
+            Some(id) => RetryOutcome::Queued(id),
+            None => match lookup()? {
+                Some(e) => RetryOutcome::NotRetryable(e.state),
+                None => RetryOutcome::NotFound,
+            },
+        })
+    }
+}
+
+/// The states `JobQueue::retry` accepts.
+pub(crate) const RETRYABLE: &str = "state IN ('failed', 'cancelled')";
 
 /// A job handed out by `claim`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -917,6 +954,26 @@ impl JobQueue for DurableQueue {
     }
     fn cancel_requested(&self, ids: &[i64]) -> StoreResult<Vec<i64>> {
         DurableQueue::cancel_requested(self, ids)
+    }
+    fn retry(&self, id: i64) -> StoreResult<RetryOutcome> {
+        let new_id = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                &format!(
+                    "INSERT INTO jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
+                                       cg_memory_max, cg_cpu_percent, cg_max_pids, priority,
+                                       queued_ms)
+                     SELECT name, program, args, memory, cpu_seconds, wall_timeout_ms,
+                            cg_memory_max, cg_cpu_percent, cg_max_pids, priority, ?2
+                       FROM jobs WHERE id = ?1 AND {RETRYABLE}
+                     RETURNING id"
+                ),
+                params![id, now_ms()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        };
+        RetryOutcome::from_insert(new_id, || JobQueue::entry(self, id))
     }
     fn record_output(&self, id: i64, o: &JobOutput) -> StoreResult<bool> {
         let changed = self.conn.lock().unwrap().execute(

@@ -730,3 +730,46 @@ fn a_low_priority_job_that_waited_long_enough_goes_before_a_new_high_one() {
     let order: Vec<i64> = (0..2).map(|_| q.claim(1).unwrap()[0].id).collect();
     assert_eq!(order, [low, high], "waiting long enough beats any priority");
 }
+
+#[test]
+fn a_failed_job_can_be_retried_as_a_new_job() {
+    use runtime::{Priority, RetryOutcome};
+    let q = DurableQueue::open(temp_queue("retry"), 1).unwrap();
+    let mut spec = sh("exit 3").arg("x");
+    spec.limits.memory = Some(64 << 20);
+    spec.limits.wall_timeout = Some(std::time::Duration::from_millis(1500));
+    let old = q
+        .enqueue_with("flaky", &spec, with_priority(Priority::High))
+        .unwrap()
+        .id;
+    assert_eq!(
+        q.retry(old).unwrap(),
+        RetryOutcome::NotRetryable("queued".into())
+    );
+    q.claim(1).unwrap();
+    assert!(q.complete(old, Some("exited with code 3")).unwrap());
+
+    let RetryOutcome::Queued(new) = q.retry(old).unwrap() else {
+        panic!("a failed job is retryable")
+    };
+    assert!(new > old);
+    let again = q.claim(1).unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!((again[0].id, again[0].name.as_str()), (new, "flaky"));
+    assert_eq!(again[0].spec, spec, "program, arguments and limits copied");
+    assert_eq!(again[0].attempt, 1, "a fresh set of attempts");
+    assert_eq!(
+        JobQueue::entry(&q, new).unwrap().unwrap().priority,
+        Priority::High
+    );
+    // The old job keeps its story.
+    let before = JobQueue::entry(&q, old).unwrap().unwrap();
+    assert_eq!(before.state, "failed");
+    assert_eq!(before.last_error.as_deref(), Some("exited with code 3"));
+
+    assert_eq!(
+        q.retry(new).unwrap(),
+        RetryOutcome::NotRetryable("running".into())
+    );
+    assert_eq!(q.retry(999).unwrap(), RetryOutcome::NotFound);
+}

@@ -28,7 +28,8 @@ use postgres::{Client, NoTls};
 use super::StoreResult;
 use super::queue::{
     Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, JobOutput, JobQueue, ListFilter,
-    ProcessSpec, QueueEntry, dependency_failed_sql, group_deps, priority_from_i64,
+    ProcessSpec, QueueEntry, RETRYABLE, RetryOutcome, dependency_failed_sql, group_deps,
+    priority_from_i64,
 };
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
@@ -460,6 +461,23 @@ impl JobQueue for PgQueue {
             &[&ids, &self.runner],
         )?;
         Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
+    /// `queued_ms` takes its default: the database's clock, like `run_after`.
+    fn retry(&self, id: i64) -> StoreResult<RetryOutcome> {
+        let row = self.client.lock().unwrap().query_opt(
+            &format!(
+                "INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds,
+                                         wall_timeout_ms, cg_memory_max, cg_cpu_percent,
+                                         cg_max_pids, priority)
+                 SELECT name, program, args, memory, cpu_seconds, wall_timeout_ms,
+                        cg_memory_max, cg_cpu_percent, cg_max_pids, priority
+                   FROM queue_jobs WHERE id = $1 AND {RETRYABLE}
+                 RETURNING id"
+            ),
+            &[&id],
+        )?;
+        RetryOutcome::from_insert(row.map(|r| r.get(0)), || self.entry(id))
     }
 
     fn record_output(&self, id: i64, o: &JobOutput) -> StoreResult<bool> {

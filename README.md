@@ -104,11 +104,13 @@ curl localhost:7878/jobs/1
 curl localhost:7878/jobs/1/output       # what its last attempt printed (stdout, stderr) and used
 curl -X DELETE localhost:7878/jobs/2   # cancel: 200 if it was queued, 202 if running (killed
                                         #  within ~0.1 s), 409 if already finished
+curl --json '{}' localhost:7878/jobs/2/retry   # run a failed or cancelled job again, as a new
+                                               #  job (201, its id); the old one keeps its error
 curl localhost:7878/metrics             # Prometheus metrics
 ```
 
 The web page at http://127.0.0.1:7878 does the same with buttons: submit (with example jobs),
-watch states live, filter, cancel. It is one file, `src/ui.html`, compiled into `raed`; no
+watch states live, filter, cancel, retry. It is one file, `src/ui.html`, compiled into `raed`; no
 build step, no JavaScript libraries, and it only uses the JSON API above.
 
 `POST /jobs` only accepts `Content-Type: application/json` (curl's `--json` sets it). Browsers let

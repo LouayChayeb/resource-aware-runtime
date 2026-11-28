@@ -37,7 +37,7 @@ pub use store::pg_queue::PgQueue;
 pub use store::postgres::PgStore;
 pub use store::queue::{
     Backoff, CancelOutcome, DurableQueue, EnqueueOptions, Enqueued, JobOutput, JobQueue,
-    ListFilter, ProcessSpec,
+    ListFilter, ProcessSpec, RetryOutcome,
 };
 pub use store::runner::run_queue;
 pub use store::sqlite::SqliteStore;

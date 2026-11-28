@@ -261,6 +261,11 @@ function renderRows() {
       b.onclick = () => cancel(j.id, b);
       act.append(b);
     }
+    if (j.state === "failed" || j.state === "cancelled") {
+      const b = el("button", { type: "button", title: "Run it again as a new job" }, "Retry");
+      b.onclick = () => retry(j.id, b);
+      act.append(b);
+    }
     return el("tr", {},
       el("td", { className: "id" }, String(j.id)),
       el("td", {}, (() => {
@@ -358,6 +363,18 @@ async function cancel(id, button) {
   const r = await fetch("/jobs/" + id, { method: "DELETE", headers: withToken() });
   if (r.status === 401) { askForToken(); return; }
   if (!r.ok && r.status !== 409) say("Cancel failed: " + (await r.text()).trim(), true);
+  refresh();
+}
+
+async function retry(id, button) {
+  button.disabled = true;
+  const r = await fetch("/jobs/" + id + "/retry", {
+    method: "POST", headers: withToken({ "Content-Type": "application/json" }), body: "{}",
+  });
+  if (r.status === 401) { askForToken(); return; }
+  const text = await r.text();
+  if (r.ok) say("Job #" + id + " queued again as #" + JSON.parse(text).id, false);
+  else { say(text.trim(), true); button.disabled = false; }
   refresh();
 }
 

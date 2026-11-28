@@ -457,3 +457,32 @@ fn higher_priorities_are_claimed_first() {
     assert_eq!(order, [high, normal, low]);
     assert_eq!(q.entry(low).unwrap().unwrap().priority, Priority::Low);
 }
+
+#[test]
+fn a_failed_or_cancelled_job_can_be_retried_as_a_new_job() {
+    use runtime::RetryOutcome;
+    let Some(s) = schema() else { return };
+    let q = queue(&s, Duration::from_secs(30));
+    let spec = sh("exit 3").arg("x");
+    let cancelled = q.enqueue("never ran", &spec).unwrap();
+    q.cancel(cancelled).unwrap();
+    let RetryOutcome::Queued(new) = q.retry(cancelled).unwrap() else {
+        panic!("a cancelled job is retryable")
+    };
+    let claimed = q.claim(5).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(
+        (claimed[0].id, claimed[0].name.as_str(), &claimed[0].spec),
+        (new, "never ran", &spec)
+    );
+    assert_eq!(
+        q.retry(new).unwrap(),
+        RetryOutcome::NotRetryable("running".into())
+    );
+    assert!(q.complete(new, None).unwrap());
+    assert_eq!(
+        q.retry(new).unwrap(),
+        RetryOutcome::NotRetryable("done".into())
+    );
+    assert_eq!(q.retry(999).unwrap(), RetryOutcome::NotFound);
+}
