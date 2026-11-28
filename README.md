@@ -44,6 +44,7 @@ Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (
 - **The queue limit is soft**: submissions arriving at the same moment can each see room, so the queue can overshoot it by a few.
 - **Groups are configured per `raed`.** Every `raed` sharing a PostgreSQL queue must get the same `--group` limits; a `raed` that doesn't know a group leaves its jobs alone.
 - **Idle `raed`s look for work every 320 ms at most.** A job submitted to the same `raed` wakes it at once; one submitted through another `raed` sharing the queue, or a delayed job coming due, can start up to 320 ms late. (PostgreSQL `LISTEN`/`NOTIFY` would remove that; not built.)
+- **Schedules are fixed intervals**, in UTC: no cron syntax, no time zones or daylight-saving rules.
 - **A history write is retried once.** During a long outage of the history database, reports of jobs that finish are lost (the queue still records how each job ended).
 
 ## Layout
@@ -132,6 +133,19 @@ come back at once.
 
 **Priorities.** `"priority": "high"` (or `"low"`) moves a job ahead of normal jobs submitted up to
 30 s before it (60 s for low ones). Waiting long enough beats any priority, so nothing starves.
+
+**Schedules.** Recurring jobs, without cron on some other machine:
+
+```bash
+curl --json '{"every_secs":86400,"start_ms":1798768800000,"job":{"name":"backup","program":"backup.sh"}}' localhost:7878/schedules
+curl localhost:7878/schedules                 # each with its last run
+curl -X DELETE localhost:7878/schedules/1    # jobs it already queued stay
+```
+Runs are due at `start_ms + k × every_secs` (UTC milliseconds; default start: now). Every `raed`
+looks about once a second and queues a due run with the idempotency key `schedule:{id}:{due}`,
+so several `raed`s sharing a PostgreSQL queue queue each run once, with no leader. After an
+outage only the latest missed run is queued, not one per miss. The page's "Repeat every" field
+makes one.
 
 **Concurrency groups.** Some resources can't be shared by many jobs at once: one GPU, an API with
 a rate limit, a database that dislikes parallel dumps. Start `raed --group gpu=1 --group backup=2`

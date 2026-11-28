@@ -154,6 +154,8 @@
         <label for="after">After jobs (ids, comma-separated)</label>
         <input id="after" class="mono" placeholder="e.g. 3, 4">
       </details>
+      <label for="every">Repeat every (seconds) <span>(makes a schedule)</span></label>
+      <input id="every" type="number" min="1" placeholder="once">
       <button class="primary" id="submit" type="submit">Submit</button>
       <div class="msg" id="msg" role="status"></div>
     </form>
@@ -172,6 +174,15 @@
         <table>
           <thead><tr><th>#</th><th>Name</th><th>State</th><th>Tries</th><th>Note</th><th></th></tr></thead>
           <tbody id="rows"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="panel" id="schedpanel" hidden>
+      <div class="toolbar"><h2>Schedules</h2></div>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>#</th><th>Name</th><th>Every</th><th>Last run</th><th>Next run</th><th></th></tr></thead>
+          <tbody id="schedrows"></tbody>
         </table>
       </div>
     </div>
@@ -372,9 +383,45 @@ async function refresh() {
     show("m-completed", metric(m, 'runtime_jobs_finished_total{outcome="completed"}'));
     show("m-failed", metric(m, 'runtime_jobs_finished_total{outcome="failed"}'));
     if (changed) render();
+    refreshSchedules();
   } catch (e) {
     setHealth("down", "unreachable");
   }
+}
+
+let lastSchedText = "";
+/** Lists the schedules (the panel stays hidden while there are none). */
+async function refreshSchedules() {
+  const r = await fetch("/schedules", { headers: withToken() });
+  if (!r.ok) return;
+  const text = await r.text();
+  // Redraw once a second anyway: "next run" moves with time.
+  const stamp = text + Math.floor(Date.now() / 1000);
+  if (stamp === lastSchedText) return;
+  lastSchedText = stamp;
+  const list = JSON.parse(text);
+  $("schedpanel").hidden = list.length === 0;
+  const time = (ms) => (ms == null ? "–" : new Date(ms).toLocaleTimeString());
+  $("schedrows").replaceChildren(...list.map((s) => {
+    const next = s.last_run_ms == null ? s.start_ms : s.last_run_ms + s.every_secs * 1000;
+    const del = el("button", { type: "button", title: "Delete this schedule (queued jobs stay)" }, "Delete");
+    del.onclick = () => deleteSchedule(s.id, del);
+    return el("tr", {},
+      el("td", { className: "id" }, String(s.id)),
+      el("td", {}, s.name),
+      el("td", {}, s.every_secs + " s"),
+      el("td", {}, time(s.last_run_ms)),
+      el("td", {}, time(next)),
+      el("td", { className: "act" }, del));
+  }));
+}
+
+async function deleteSchedule(id, button) {
+  button.disabled = true;
+  const r = await fetch("/schedules/" + id, { method: "DELETE", headers: withToken() });
+  if (r.status === 401) { askForToken(); return; }
+  if (!r.ok && r.status !== 404) say("Delete failed: " + (await r.text()).trim(), true);
+  refreshSchedules();
 }
 
 async function cancel(id, button) {
@@ -421,15 +468,22 @@ $("form").addEventListener("submit", async (ev) => {
   if ($("priority").value !== "normal") job.priority = $("priority").value;
   if ($("group").value.trim()) job.group = $("group").value.trim();
 
+  // "Repeat every" makes a schedule instead of a single job.
+  const every = Number($("every").value || 0);
+  const url = every ? "/schedules" : "/jobs";
+  const body = every ? { every_secs: every, job } : job;
+
   $("submit").disabled = true;
   try {
-    const r = await fetch("/jobs", {
-      method: "POST", headers: withToken({ "Content-Type": "application/json" }), body: JSON.stringify(job),
+    const r = await fetch(url, {
+      method: "POST", headers: withToken({ "Content-Type": "application/json" }), body: JSON.stringify(body),
     });
     if (r.status === 401) { askForToken(); say("This raed needs its token (top right).", true); return; }
     const text = await r.text();
-    if (r.ok) say("Submitted job #" + JSON.parse(text).id, false);
-    else say(text.trim(), true);
+    if (r.ok) {
+      const made = JSON.parse(text);
+      say(every ? `Scheduled #${made.id}: "${made.name}" every ${every} s` : "Submitted job #" + made.id, false);
+    } else say(text.trim(), true);
   } catch (e) {
     say("raed is unreachable", true);
   } finally {
@@ -452,7 +506,7 @@ $("tokenform").addEventListener("submit", (ev) => {
 document.querySelectorAll("[data-ex]").forEach((b) => b.addEventListener("click", () => {
   const ex = EXAMPLES[b.dataset.ex];
   $("name").value = ex.name; $("program").value = ex.program; $("args").value = ex.args;
-  $("timeout").value = ex.timeout || ""; $("mem").value = ""; $("cpu").value = ""; $("delay").value = ""; $("after").value = ""; $("priority").value = "normal"; $("group").value = "";
+  $("timeout").value = ex.timeout || ""; $("mem").value = ""; $("cpu").value = ""; $("delay").value = ""; $("after").value = ""; $("priority").value = "normal"; $("group").value = ""; $("every").value = "";
   if (ex.timeout) document.querySelector("details").open = true;
 }));
 

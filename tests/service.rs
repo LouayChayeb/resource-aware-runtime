@@ -342,8 +342,8 @@ fn the_web_page_is_served_and_other_sites_cannot_submit_jobs() {
     let (status, page) = get(addr, "/").unwrap();
     assert_eq!(status, "HTTP/1.1 200 OK");
     assert!(page.contains("<title>raed</title>"));
-    // The page only talks to the JSON API.
-    assert!(page.contains("fetch(\"/jobs\""));
+    // The page only talks to the JSON API (submits go to one of these two).
+    assert!(page.contains("every ? \"/schedules\" : \"/jobs\""));
 
     // A web page on another site can make the browser send these without
     // asking first ("simple" requests). They must not create jobs.
