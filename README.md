@@ -136,7 +136,9 @@ soft limit: submissions arriving at the same moment can overshoot it slightly.
 **Database outages.** If the database stops answering (PostgreSQL restarting, the network
 cut), `raed` keeps running: `/health` says 503, the runner waits (100 ms, doubling up to 5 s) and
 keeps finished results until it can save them, and the PostgreSQL connection is replaced on the
-next try. `/metrics` also shows jobs per state from the queue (`raed_jobs{state=...}`).
+next try. `/metrics` also shows jobs per state from the queue (`raed_jobs{state=...}`) and the
+API's own requests by route and status with their latency (`raed_http_requests_total`,
+`raed_http_request_seconds`).
 
 **Slow clients.** 8 threads answer requests; a request must arrive whole within 5 s (408
 otherwise), and when all threads are busy and 32 connections already wait, new ones get 503 at

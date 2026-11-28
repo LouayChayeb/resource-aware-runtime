@@ -111,6 +111,13 @@ fn jobs_submitted_over_http_run_and_are_recorded() {
         "raed_jobs{state=\"failed\"} 1",
         "raed_jobs{state=\"cancelled\"} 0",
         "# TYPE raed_jobs gauge",
+        // The API's own requests, by route template (never raw ids).
+        "raed_http_requests_total{method=\"POST\",route=\"/jobs\",status=\"201\"} 6",
+        "raed_http_requests_total{method=\"POST\",route=\"/jobs\",status=\"400\"} 2",
+        "raed_http_requests_total{method=\"GET\",route=\"other\",status=\"404\"} 1",
+        "raed_http_requests_total{method=\"GET\",route=\"/jobs/{id}\",status=\"400\"} 1",
+        "raed_http_requests_total{method=\"GET\",route=\"/jobs/{id}\",status=\"200\"} 1",
+        "# TYPE raed_http_request_seconds histogram",
     ] {
         assert!(metrics.contains(line), "{line} missing in:\n{metrics}");
     }

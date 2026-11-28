@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,7 @@ use crate::exec::pool::{MetricsHandle, WorkerPool};
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
 use crate::measure::http::{HttpServer, Request, Response, metrics_route};
+use crate::measure::metrics::HttpMetrics;
 use crate::store::pg_queue::PgQueue;
 use crate::store::postgres::PgStore;
 use crate::store::queue::{
@@ -342,11 +343,19 @@ impl Service {
                 max_queued: config.max_queued,
                 job_limits: config.job_limits,
             };
+            let http_metrics = HttpMetrics::default();
             HttpServer::start(&config.listen, move |req| {
-                if let Some(denied) = check_access(req, token.as_deref()) {
-                    return denied;
-                }
-                route(req, &*queue, &metrics, &stop, admission)
+                let start = Instant::now();
+                let response = check_access(req, token.as_deref()).unwrap_or_else(|| {
+                    route(req, &*queue, &metrics, &stop, admission, &http_metrics)
+                });
+                http_metrics.observe(
+                    &req.method,
+                    route_of(&req.path),
+                    response.status,
+                    start.elapsed(),
+                );
+                response
             })?
         };
 
@@ -466,13 +475,18 @@ fn route(
     metrics: &MetricsHandle,
     stop: &AtomicBool,
     admission: Admission,
+    http: &HttpMetrics,
 ) -> Response {
     let stopping = stop.load(Ordering::SeqCst);
     // "/jobs?state=failed&limit=50" -> path "/jobs", query "state=failed&limit=50"
     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
     let result: StoreResult<Response> = match (req.method.as_str(), path) {
         ("GET", "/") => Ok(Response::html(200, UI)),
-        ("GET", "/metrics") => Ok(with_queue_metrics(metrics_route(req, metrics), queue)),
+        ("GET", "/metrics") => Ok(with_service_metrics(
+            metrics_route(req, metrics),
+            queue,
+            http,
+        )),
         ("GET", "/health") if stopping => Ok(Response::text(503, "stopping\n")),
         // "ok" only if the database answers: a raed that can't reach its
         // queue accepts nothing, and a load balancer should send traffic
@@ -527,14 +541,20 @@ fn route(
     result.unwrap_or_else(|e| Response::text(500, format!("{e}\n")))
 }
 
-/// Adds the durable queue's jobs per state to the pool's metrics. The pool
-/// only knows this process's jobs; the queue knows every job, including the
-/// ones other `raed`s run and the ones still waiting. Every state is listed,
-/// zeros too, so a series never disappears from a graph.
-fn with_queue_metrics(mut response: Response, queue: &dyn JobQueue) -> Response {
+/// Adds the API's request counts and the durable queue's jobs per state to
+/// the pool's metrics. The pool only knows this process's jobs; the queue
+/// knows every job, including the ones other `raed`s run and the ones still
+/// waiting. Every state is listed, zeros too, so a series never disappears
+/// from a graph. Without the database, the request counts are still there.
+fn with_service_metrics(
+    mut response: Response,
+    queue: &dyn JobQueue,
+    http: &HttpMetrics,
+) -> Response {
     if response.status != 200 {
         return response;
     }
+    http.render(&mut response.body, "raed");
     let counts: BTreeMap<String, u64> = match queue.counts() {
         Ok(counts) => counts.into_iter().collect(),
         Err(e) => {
@@ -552,6 +572,27 @@ fn with_queue_metrics(mut response: Response, queue: &dyn JobQueue) -> Response 
             .push_str(&format!("raed_jobs{{state=\"{state}\"}} {n}\n"));
     }
     response
+}
+
+/// The route a path belongs to, as a fixed label for metrics.
+fn route_of(path: &str) -> &'static str {
+    let path = path.split_once('?').map_or(path, |(p, _)| p);
+    let Some(rest) = path.strip_prefix("/jobs/") else {
+        return match path {
+            "/" => "/",
+            "/metrics" => "/metrics",
+            "/health" => "/health",
+            "/jobs" => "/jobs",
+            _ => "other",
+        };
+    };
+    match rest.split_once('/') {
+        None if rest == "counts" => "/jobs/counts",
+        None => "/jobs/{id}",
+        Some((_, "output")) => "/jobs/{id}/output",
+        Some((_, "retry")) => "/jobs/{id}/retry",
+        Some(_) => "other",
+    }
 }
 
 fn priority_name(p: Priority) -> &'static str {

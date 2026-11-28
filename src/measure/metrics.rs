@@ -10,7 +10,9 @@
 //! the pool's locked state (queue length, reserved memory) are passed in when
 //! rendering.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -64,6 +66,65 @@ impl Histogram {
         let sum = self.sum_micros.load(Ordering::Relaxed) as f64 / 1e6;
         let _ = writeln!(out, "{name}_sum {sum}");
         let _ = writeln!(out, "{name}_count {cumulative}");
+    }
+}
+
+/// Requests an HTTP API answered, by method, route and status, and how long
+/// they took. Routes are templates (`/jobs/{id}`), never raw paths: every
+/// distinct label set is a separate series in Prometheus, so raw ids would
+/// grow without end.
+#[derive(Default)]
+pub struct HttpMetrics {
+    requests: Mutex<BTreeMap<(&'static str, &'static str, u16), u64>>,
+    duration: Histogram,
+}
+
+impl HttpMetrics {
+    pub fn observe(&self, method: &str, route: &'static str, status: u16, took: Duration) {
+        let method = match method {
+            "GET" => "GET",
+            "POST" => "POST",
+            "DELETE" => "DELETE",
+            _ => "other",
+        };
+        *self
+            .requests
+            .lock()
+            .unwrap()
+            .entry((method, route, status))
+            .or_insert(0) += 1;
+        self.duration.observe(took);
+    }
+
+    /// How many requests matched, for tests.
+    pub fn count(&self, method: &str, route: &str, status: u16) -> u64 {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((m, r, s), _)| *m == method && *r == route && *s == status)
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    pub fn render(&self, out: &mut String, prefix: &str) {
+        let name = format!("{prefix}_http_requests_total");
+        let _ = writeln!(
+            out,
+            "# HELP {name} HTTP requests answered, by method, route and status."
+        );
+        let _ = writeln!(out, "# TYPE {name} counter");
+        for ((method, route, status), n) in self.requests.lock().unwrap().iter() {
+            let _ = writeln!(
+                out,
+                "{name}{{method=\"{method}\",route=\"{route}\",status=\"{status}\"}} {n}"
+            );
+        }
+        self.duration.render(
+            out,
+            &format!("{prefix}_http_request_seconds"),
+            "Time from a request read to its answer computed.",
+        );
     }
 }
 

@@ -95,10 +95,20 @@
     {
       "type": "timeseries",
       "title": "raed: jobs in the durable queue, by state",
-      "gridPos": { "x": 0, "y": 32, "w": 24, "h": 8 },
+      "gridPos": { "x": 0, "y": 32, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "refId": "A", "expr": "raed_jobs{state=~\"queued|running\"}", "legendFormat": "{{state}}" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "raed: API requests per second by status, and P95 time",
+      "gridPos": { "x": 12, "y": 32, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum by (status) (rate(raed_http_requests_total[30s]))", "legendFormat": "{{status}}" },
+        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(raed_http_request_seconds_bucket[30s])))", "legendFormat": "p95 seconds" }
       ]
     }
   ]
