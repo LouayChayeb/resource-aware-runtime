@@ -213,5 +213,6 @@ Rust for this part: `unsafe`, raw pointers, `std::alloc::{Layout, GlobalAlloc}`,
 - [ ] **Reconnecting**: a client notices a dead connection only when a query fails; the next use replaces it. Where: `PgQueue::client`, test `a_queue_reconnects_after_its_connection_is_cut` (`pg_terminate_backend`).
 - [ ] **Health checks that check something**: "ok" only if the database answers, so a load balancer stops sending jobs to a `raed` that can't store them. Where: `GET /health` in `route`.
 - [ ] **Gauges from the database**: the pool knows only its own process; jobs per state across every `raed` come from the queue, every state listed so no series disappears. Where: `with_queue_metrics` in `src/service.rs`, the last panel of `monitoring/grafana/dashboards/runtime.json`.
+- [ ] **Defaults and ceilings (policy at the edge)**: a limit that only applies when the client volunteers one binds nobody; fill in a default, refuse more than the maximum, and check the configuration itself at startup. Where: `JobLimits::apply` and `JobLimits::check` in `src/service.rs`, test `service_wide_job_limits_fill_in_defaults_and_refuse_too_much`.
 - [ ] **Signal handlers**: only async-signal-safe work (an atomic store) inside them. Where: `stop_on_signals` in `src/service.rs`.
 - [ ] **Profiling**: `perf`, flame graphs, `heaptrack`

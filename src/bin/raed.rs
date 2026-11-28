@@ -12,6 +12,12 @@
 //!                                            (default 7; 0 keeps them forever)
 //!         [--max-queued N]                   refuse new jobs (503) while N are waiting
 //!                                            (default 100000; 0: no limit)
+//!         [--default-timeout-secs S]         timeout of jobs that set none (default 3600)
+//!         [--max-timeout-secs S]             longest timeout a job may ask for (default
+//!                                            86400)
+//!         [--max-memory-mb M]                most memory a job may ask for, and what jobs
+//!                                            that ask for none get (default: no limit)
+//!                                            (0 turns any of these three off)
 //!         [--token TOKEN]                    require `Authorization: Bearer TOKEN` on /jobs
 //!                                            (or set RAE_TOKEN, which `ps` can't show)
 //!
@@ -36,7 +42,19 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
-use runtime::service::{Backend, Service, ServiceConfig, stop_on_signals};
+use runtime::service::{Backend, JobLimits, Service, ServiceConfig, stop_on_signals};
+
+/// A whole number of seconds from `flag` (or `default`); 0 means none.
+fn secs_or_none(
+    option: &impl Fn(&str) -> Option<String>,
+    flag: &str,
+    default: u64,
+) -> Option<Duration> {
+    match option(flag).map_or(default, |s| s.parse().expect(flag)) {
+        0 => None,
+        s => Some(Duration::from_secs(s)),
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -83,6 +101,16 @@ fn main() {
         {
             0 => None,
             n => Some(n),
+        },
+        job_limits: JobLimits {
+            default_timeout: secs_or_none(&option, "--default-timeout-secs", 3600),
+            max_timeout: secs_or_none(&option, "--max-timeout-secs", 24 * 3600),
+            max_memory: match option("--max-memory-mb")
+                .map_or(0, |mb| mb.parse::<u64>().expect("--max-memory-mb"))
+            {
+                0 => None,
+                mb => Some(mb << 20),
+            },
         },
         // Prefer the environment: every user on the machine can read another
         // process's command line, not its environment.

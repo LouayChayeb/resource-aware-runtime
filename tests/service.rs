@@ -24,6 +24,7 @@ fn config(name: &str) -> ServiceConfig {
         retry_backoff: Duration::ZERO,
         retention: None,
         max_queued: None,
+        job_limits: Default::default(),
     }
 }
 
@@ -190,6 +191,7 @@ fn two_services_share_one_postgres_queue() {
         retry_backoff: Duration::ZERO,
         retention: None,
         max_queued: None,
+        job_limits: Default::default(),
     };
     let a = match Service::start(pg("127.0.0.1:0")) {
         Ok(s) => s,
@@ -947,4 +949,72 @@ fn a_failed_job_can_be_retried_over_http() {
     // raw_request adds its own JSON Content-Type after ours; the server reads
     // the first one it finds, text/plain.
     assert!(form.starts_with("HTTP/1.1 415"), "{form}");
+}
+
+#[test]
+fn service_wide_job_limits_fill_in_defaults_and_refuse_too_much() {
+    use runtime::service::JobLimits;
+    let cfg = ServiceConfig {
+        job_limits: JobLimits {
+            default_timeout: Some(Duration::from_millis(300)),
+            max_timeout: Some(Duration::from_secs(5)),
+            max_memory: Some(256 << 20),
+        },
+        max_attempts: 1,
+        ..config("limits")
+    };
+    let service = Service::start(cfg).unwrap();
+    let addr = service.addr();
+    let (status, body) = post(
+        addr,
+        "/jobs",
+        r#"{"name":"long","program":"true","limits":{"timeout_ms":10000}}"#,
+    )
+    .unwrap();
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert!(body.contains("timeout_ms must be at most 5000"), "{body}");
+    let (status, body) = post(
+        addr,
+        "/jobs",
+        r#"{"name":"big","program":"true","limits":{"memory_bytes":1073741824}}"#,
+    )
+    .unwrap();
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert!(
+        body.contains("memory_bytes must be at most 268435456"),
+        "{body}"
+    );
+
+    // No timeout asked for: it gets the default and is stopped after 300 ms.
+    let start = Instant::now();
+    let (status, _) = post(
+        addr,
+        "/jobs",
+        r#"{"name":"forever","program":"sleep","args":["30"]}"#,
+    )
+    .unwrap();
+    assert_eq!(status, "HTTP/1.1 201 Created");
+    let all = wait_until_settled(&service);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        all[0].last_error.as_deref(),
+        Some("timed out, killed by the runtime")
+    );
+    service.stop();
+    service.wait().unwrap();
+
+    // A default longer than the maximum is a configuration mistake.
+    let wrong = ServiceConfig {
+        job_limits: JobLimits {
+            default_timeout: Some(Duration::from_secs(10)),
+            max_timeout: Some(Duration::from_secs(5)),
+            max_memory: None,
+        },
+        ..config("limits-wrong")
+    };
+    assert!(Service::start(wrong).is_err());
 }

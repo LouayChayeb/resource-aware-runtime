@@ -78,11 +78,69 @@ pub struct ServiceConfig {
     /// waiting. `None`: no limit. A soft limit: requests arriving at the same
     /// moment can each see room and all get in.
     pub max_queued: Option<u64>,
+    /// Limits every job gets, whatever it asks for.
+    pub job_limits: JobLimits,
     /// With a token, every `/jobs` request must send `Authorization: Bearer
     /// <token>`. Without one, raed only answers requests addressed to this
     /// machine (`Host: localhost`, `127.0.0.1` or `[::1]`) and refuses to
     /// listen on any other address.
     pub token: Option<String>,
+}
+
+/// Service-wide limits on submitted jobs. Without them, one job that sets no
+/// timeout can hold a worker forever, and a job may ask for any amount of
+/// memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JobLimits {
+    /// Timeout for jobs that set none.
+    pub default_timeout: Option<Duration>,
+    /// Longest `timeout_ms` a job may ask for (400 beyond it).
+    pub max_timeout: Option<Duration>,
+    /// Largest `memory_bytes` a job may ask for (400 beyond it); a job that
+    /// sets none gets this, or the limit would only bind jobs that
+    /// volunteer one.
+    pub max_memory: Option<u64>,
+}
+
+impl JobLimits {
+    /// Fills in defaults, or says which limit the job asks too much of.
+    fn apply(&self, limits: &mut ProcessLimits) -> Result<(), String> {
+        if let (Some(asked), Some(max)) = (limits.wall_timeout, self.max_timeout)
+            && asked > max
+        {
+            return Err(format!(
+                "timeout_ms must be at most {} on this raed\n",
+                max.as_millis()
+            ));
+        }
+        if let (Some(asked), Some(max)) = (limits.memory, self.max_memory)
+            && asked > max
+        {
+            return Err(format!("memory_bytes must be at most {max} on this raed\n"));
+        }
+        limits.wall_timeout = limits.wall_timeout.or(self.default_timeout);
+        limits.memory = limits.memory.or(self.max_memory);
+        Ok(())
+    }
+
+    fn check(&self) -> StoreResult<()> {
+        if let (Some(default), Some(max)) = (self.default_timeout, self.max_timeout)
+            && default > max
+        {
+            return Err(format!(
+                "the default timeout ({default:?}) is longer than the maximum ({max:?})"
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// What `POST /jobs` admits.
+#[derive(Debug, Clone, Copy)]
+struct Admission {
+    max_queued: Option<u64>,
+    job_limits: JobLimits,
 }
 
 /// The web page served at `GET /`: one file, no build step, compiled into
@@ -204,6 +262,7 @@ fn janitor(queue: Arc<dyn JobQueue>, retention: Duration, stop: Arc<AtomicBool>)
 impl Service {
     pub fn start(config: ServiceConfig) -> StoreResult<Service> {
         check_exposure(&config.listen, config.token.as_deref())?;
+        config.job_limits.check()?;
         let (queue, history): (Arc<dyn JobQueue>, Box<dyn HistoryStore>) = match &config.backend {
             Backend::Sqlite {
                 queue_path,
@@ -279,12 +338,15 @@ impl Service {
         let http = {
             let stop = Arc::clone(&stop);
             let token = config.token.clone();
-            let max_queued = config.max_queued;
+            let admission = Admission {
+                max_queued: config.max_queued,
+                job_limits: config.job_limits,
+            };
             HttpServer::start(&config.listen, move |req| {
                 if let Some(denied) = check_access(req, token.as_deref()) {
                     return denied;
                 }
-                route(req, &*queue, &metrics, &stop, max_queued)
+                route(req, &*queue, &metrics, &stop, admission)
             })?
         };
 
@@ -403,7 +465,7 @@ fn route(
     queue: &dyn JobQueue,
     metrics: &MetricsHandle,
     stop: &AtomicBool,
-    max_queued: Option<u64>,
+    admission: Admission,
 ) -> Response {
     let stopping = stop.load(Ordering::SeqCst);
     // "/jobs?state=failed&limit=50" -> path "/jobs", query "state=failed&limit=50"
@@ -428,11 +490,11 @@ fn route(
             415,
             "send JSON (Content-Type: application/json)\n",
         )),
-        ("POST", "/jobs") => submit(req, queue, max_queued),
+        ("POST", "/jobs") => submit(req, queue, admission),
         ("POST", _) if path.starts_with("/jobs/") && path.ends_with("/retry") => retry(
             &path["/jobs/".len()..path.len() - "/retry".len()],
             queue,
-            max_queued,
+            admission.max_queued,
         ),
         ("GET", "/jobs") => list_jobs(query, queue),
         ("GET", "/jobs/counts") => queue.counts().map(|counts| {
@@ -582,7 +644,7 @@ const MAX_KEY_LEN: usize = 200;
 /// job's wait) growing without end. A job with a key that was accepted
 /// before is refused too while the queue is full; asking again later
 /// returns its id.
-fn submit(req: &Request, queue: &dyn JobQueue, max_queued: Option<u64>) -> StoreResult<Response> {
+fn submit(req: &Request, queue: &dyn JobQueue, admission: Admission) -> StoreResult<Response> {
     let key = req.header("idempotency-key");
     if key.is_some_and(|k| k.is_empty() || k.len() > MAX_KEY_LEN) {
         return Ok(Response::text(
@@ -635,14 +697,18 @@ fn submit(req: &Request, queue: &dyn JobQueue, max_queued: Option<u64>) -> Store
             ));
         }
     }
+    let mut limits: ProcessLimits = job.limits.into();
+    if let Err(too_much) = admission.job_limits.apply(&mut limits) {
+        return Ok(Response::text(400, too_much));
+    }
     // Checked last, so a broken request gets its 400 even when full.
-    if let Some(full) = queue_full(queue, max_queued)? {
+    if let Some(full) = queue_full(queue, admission.max_queued)? {
         return Ok(full);
     }
     let spec = ProcessSpec {
         program: job.program,
         args: job.args,
-        limits: job.limits.into(),
+        limits,
     };
     let options = EnqueueOptions {
         key,
