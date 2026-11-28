@@ -322,9 +322,19 @@ function metric(text, name) {
   return m ? Number(m[1]) : null;
 }
 
-function setHealth(kind, label) {
+function setHealth(kind, label, detail) {
   $("dot").className = "dot " + kind;
   $("health").textContent = label;
+  $("health").title = detail || "";
+}
+
+/** Shows what /health said. False if raed can't serve jobs right now. */
+async function showHealth(hr) {
+  if (hr.ok) { setHealth("ok", "running"); return true; }
+  const text = (await hr.text()).trim();
+  if (text.startsWith("stopping")) setHealth("stopping", "shutting down", text);
+  else setHealth("down", "database unreachable", text);
+  return false;
 }
 
 async function refresh() {
@@ -334,9 +344,12 @@ async function refresh() {
       fetch(query, { headers: withToken() }), fetch("/jobs/counts", { headers: withToken() }),
       fetch("/health"), fetch("/metrics"),
     ]);
+    // Health first: with the database gone, /jobs fails too, and the page
+    // should say why instead of "unreachable".
+    const healthy = await showHealth(hr);
     if (cr.ok) totals = await cr.json();
     if (jr.status === 401) { askForToken(); return; }
-    if (!jr.ok) throw new Error("GET /jobs: " + jr.status);
+    if (!jr.ok) { if (healthy) setHealth("down", "error", "GET /jobs: " + jr.status); return; }
     $("tokenform").hidden = true;
     // Redraw when the shown jobs or the totals changed (jobs outside the
     // shown page can change the totals alone).
@@ -345,7 +358,6 @@ async function refresh() {
     const changed = seen !== lastJobsText;
     lastJobsText = seen;
     jobs = JSON.parse(jobsJson);
-    setHealth(hr.ok ? "ok" : "stopping", hr.ok ? "running" : "shutting down");
     const m = await mr.text();
     const show = (id, v) => { $(id).textContent = v == null ? "–" : String(v); };
     show("m-running", metric(m, "runtime_jobs_running"));
