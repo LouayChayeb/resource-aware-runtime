@@ -2,6 +2,7 @@
 //! records how each one ended.
 
 use std::collections::HashMap;
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,38 @@ pub const CANCEL_CHECK_EVERY: Duration = Duration::from_millis(100);
 /// First wait after a database error; it doubles up to `MAX_ERROR_WAIT`.
 const MIN_ERROR_WAIT: Duration = Duration::from_millis(100);
 const MAX_ERROR_WAIT: Duration = Duration::from_secs(5);
+/// An idle runner asks the queue for work after 20 ms, then waits twice as
+/// long each time it finds none, up to this. A `Wake` cuts the wait short.
+const MAX_IDLE_WAIT: Duration = Duration::from_millis(320);
+const MIN_IDLE_WAIT: Duration = Duration::from_millis(20);
+
+/// Wakes an idle runner at once, instead of after its idle wait: `raed`
+/// calls `notify` when it accepts a job. The flag remembers a notify that
+/// comes while the runner isn't waiting yet, so it can't be lost (the same
+/// lost wake-up the worker pool guards against).
+#[derive(Default)]
+pub struct Wake {
+    woken: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Wake {
+    pub fn notify(&self) {
+        *self.woken.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    /// Waits until notified or `timeout` passes; true if notified.
+    fn wait(&self, timeout: Duration) -> bool {
+        let woken = self.woken.lock().unwrap();
+        let (mut woken, _) = self
+            .cv
+            .wait_timeout_while(woken, timeout, |woken| !*woken)
+            .unwrap();
+        std::mem::replace(&mut *woken, false)
+    }
+}
+
 /// While stopping, how long to keep trying to save finished results to a
 /// database that doesn't answer. Unsaved jobs are recovered and run again
 /// later (at-least-once).
@@ -69,6 +102,33 @@ pub fn serve_queue(
     exit_when_empty: bool,
     on_report: &mut dyn FnMut(&JobReport),
 ) -> StoreResult<RunnerStats> {
+    serve_queue_with(
+        queue,
+        pool,
+        in_flight,
+        stop,
+        exit_when_empty,
+        on_report,
+        None,
+    )
+}
+
+/// Like `serve_queue`; `wake` ends an idle wait early (see `Wake`).
+///
+/// Idle, the runner waits 20 ms between looks, doubling to 320 ms: an idle
+/// service then costs the database a few queries a second instead of ~50.
+/// A job submitted through this process wakes it at once; one submitted
+/// elsewhere (another `raed`, or a delayed job coming due) waits at most
+/// 320 ms longer.
+pub fn serve_queue_with(
+    queue: &dyn JobQueue,
+    pool: &mut WorkerPool,
+    in_flight: usize,
+    stop: &dyn Fn() -> bool,
+    exit_when_empty: bool,
+    on_report: &mut dyn FnMut(&JobReport),
+    wake: Option<&Wake>,
+) -> StoreResult<RunnerStats> {
     let mut runner = Runner {
         queue,
         pool,
@@ -83,6 +143,7 @@ pub fn serve_queue(
         last_cancel_check: Instant::now(),
     };
     let mut error_wait = MIN_ERROR_WAIT;
+    let mut idle_wait = MIN_IDLE_WAIT;
     let mut failing_since: Option<Instant> = None;
     loop {
         let stopping = stop();
@@ -93,12 +154,28 @@ pub fn serve_queue(
                 failing_since = None;
                 match step {
                     // Nothing could be claimed: the queue is empty, or its
-                    // jobs aren't due yet (delayed). Wait a little instead of
-                    // asking the database again at once, which would spin a
-                    // core on queries.
-                    Step::Idle => thread::sleep(Duration::from_millis(20)),
-                    Step::Waiting => thread::sleep(Duration::from_millis(2)),
-                    Step::Progress | Step::Finished => {}
+                    // jobs aren't due yet (delayed). Wait instead of asking
+                    // the database again at once, which would spin a core
+                    // on queries; longer each time nothing turns up.
+                    Step::Idle => {
+                        let woken = match wake {
+                            Some(wake) => wake.wait(idle_wait),
+                            None => {
+                                thread::sleep(idle_wait);
+                                false
+                            }
+                        };
+                        idle_wait = if woken {
+                            MIN_IDLE_WAIT
+                        } else {
+                            (idle_wait * 2).min(MAX_IDLE_WAIT)
+                        };
+                    }
+                    Step::Waiting => {
+                        idle_wait = MIN_IDLE_WAIT;
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Step::Progress | Step::Finished => idle_wait = MIN_IDLE_WAIT,
                 }
             }
             Err(e) if exit_when_empty => return Err(e),
@@ -301,5 +378,37 @@ impl Runner<'_> {
             (self.on_report)(&f.report);
         }
         Ok(any)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_notify_before_the_wait_is_not_lost() {
+        let wake = Wake::default();
+        wake.notify();
+        let start = Instant::now();
+        assert!(wake.wait(Duration::from_secs(5)), "remembered");
+        assert!(start.elapsed() < Duration::from_millis(100));
+        // Used up: the next wait times out.
+        assert!(!wake.wait(Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn a_notify_ends_a_wait_early() {
+        let wake = std::sync::Arc::new(Wake::default());
+        let notifier = {
+            let wake = std::sync::Arc::clone(&wake);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                wake.notify();
+            })
+        };
+        let start = Instant::now();
+        assert!(wake.wait(Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        notifier.join().unwrap();
     }
 }

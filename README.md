@@ -29,6 +29,7 @@ Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (
 | This crate's allocator as the global allocator | about equal to glibc at 8 workers |
 | A `Release` weakened to `Relaxed` in the lock-free queue | passed the stress test 3/3, caught at once by loom |
 | Idle `raed` holding one delayed job, CPU over 2 s | 2,050 ms before the polling fix, 60 ms after |
+| Idle `raed` on PostgreSQL, transactions per second it costs the database | 132 → 90 (claim in one round trip) → 6 (idle backoff + wake on submit) |
 | 6 runners racing for a concurrency group of 2 (PostgreSQL) | never more than 2; 10–12 at once without the advisory lock |
 | PostgreSQL restarted under a running `raed` (12 jobs) | all done, one attempt each, no history record lost |
 | Queue alone, claim 8 + complete each (`cargo bench --bench claim`) | SQLite ~2,600 jobs/s; PostgreSQL ~200 jobs/s, bound by ~3 ms per round trip (WSL2 to Docker); groups cost no measurable extra |

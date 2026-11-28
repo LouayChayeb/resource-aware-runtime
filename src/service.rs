@@ -40,7 +40,7 @@ use crate::store::queue::{
     Backoff, CancelOutcome, DurableQueue, EnqueueOptions, JobQueue, ListFilter, ProcessSpec,
     QueueEntry, RetryOutcome,
 };
-use crate::store::runner::{RunnerStats, serve_queue};
+use crate::store::runner::{RunnerStats, Wake, serve_queue_with};
 use crate::store::sqlite::SqliteStore;
 use crate::store::{HistoryStore, StoreResult};
 
@@ -252,6 +252,8 @@ pub struct Service {
     stop: Arc<AtomicBool>,
     runner: Option<JoinHandle<StoreResult<RunnerStats>>>,
     janitor: Option<JoinHandle<()>>,
+    /// Wakes the idle runner: a job was accepted, or it's time to stop.
+    wake: Arc<Wake>,
 }
 
 /// Deletes old finished jobs now and then until `stop` is set: every half
@@ -300,9 +302,10 @@ impl Service {
         let metrics = pool.metrics_handle();
         let run = history.start_run(config.workers, pool.scheduler_name(), "raed")?;
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Wake::default());
 
         let runner = {
-            let (queue, stop) = (Arc::clone(&queue), Arc::clone(&stop));
+            let (queue, stop, wake) = (Arc::clone(&queue), Arc::clone(&stop), Arc::clone(&wake));
             // Claim only as many jobs as there are workers, so every claimed
             // job starts at once and "running" in the API is true. Claiming
             // more would keep workers busier between jobs, but extra jobs
@@ -313,7 +316,7 @@ impl Service {
             thread::Builder::new()
                 .name("runner".into())
                 .spawn(move || {
-                    let stats = serve_queue(
+                    let stats = serve_queue_with(
                         &*queue,
                         &mut pool,
                         in_flight,
@@ -331,6 +334,7 @@ impl Service {
                                 eprintln!("raed: could not save job {} to history: {e}", report.id);
                             }
                         },
+                        Some(&wake),
                     );
                     pool.shutdown();
                     stats
@@ -350,7 +354,7 @@ impl Service {
         };
 
         let http = {
-            let stop = Arc::clone(&stop);
+            let (stop, wake) = (Arc::clone(&stop), Arc::clone(&wake));
             let token = config.token.clone();
             let admission = Admission {
                 max_queued: config.max_queued,
@@ -361,7 +365,15 @@ impl Service {
             HttpServer::start(&config.listen, move |req| {
                 let start = Instant::now();
                 let response = check_access(req, token.as_deref()).unwrap_or_else(|| {
-                    route(req, &*queue, &metrics, &stop, &admission, &http_metrics)
+                    route(
+                        req,
+                        &*queue,
+                        &metrics,
+                        &stop,
+                        &admission,
+                        &http_metrics,
+                        &wake,
+                    )
                 });
                 http_metrics.observe(
                     &req.method,
@@ -378,6 +390,7 @@ impl Service {
             stop,
             runner: Some(runner),
             janitor,
+            wake,
         })
     }
 
@@ -388,6 +401,7 @@ impl Service {
     /// Asks for a graceful stop; `wait` completes it.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.wake.notify();
     }
 
     /// Waits for running jobs to finish, then shuts the API down.
@@ -490,6 +504,7 @@ fn route(
     stop: &AtomicBool,
     admission: &Admission,
     http: &HttpMetrics,
+    wake: &Wake,
 ) -> Response {
     let stopping = stop.load(Ordering::SeqCst);
     // "/jobs?state=failed&limit=50" -> path "/jobs", query "state=failed&limit=50"
@@ -518,13 +533,14 @@ fn route(
             415,
             "send JSON (Content-Type: application/json)\n",
         )),
-        ("POST", "/jobs") => submit(req, queue, admission),
+        ("POST", "/jobs") => submit(req, queue, admission).inspect(|r| wake_on_new_job(r, wake)),
         ("POST", _) if path.starts_with("/jobs/") && path.ends_with("/retry") => retry(
             &path["/jobs/".len()..path.len() - "/retry".len()],
             req,
             queue,
             admission.max_queued,
-        ),
+        )
+        .inspect(|r| wake_on_new_job(r, wake)),
         ("GET", "/jobs") => list_jobs(query, queue),
         ("GET", "/jobs/counts") => queue.counts().map(|counts| {
             Response::json(200, &counts.into_iter().collect::<BTreeMap<String, u64>>())
@@ -587,6 +603,14 @@ fn with_service_metrics(
             .push_str(&format!("raed_jobs{{state=\"{state}\"}} {n}\n"));
     }
     response
+}
+
+/// A 201 means a job was just queued: wake the runner instead of letting it
+/// find the job after its idle wait.
+fn wake_on_new_job(response: &Response, wake: &Wake) {
+    if response.status == 201 {
+        wake.notify();
+    }
 }
 
 /// The route a path belongs to, as a fixed label for metrics.

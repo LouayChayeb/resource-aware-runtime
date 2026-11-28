@@ -1096,3 +1096,35 @@ fn a_retry_sent_twice_with_an_idempotency_key_creates_one_job() {
     service.stop();
     service.wait().unwrap();
 }
+
+#[test]
+fn an_idle_raed_starts_a_new_job_at_once() {
+    // Idle, the runner looks for work less and less often (up to every
+    // 320 ms); a job submitted here wakes it instead of waiting for that.
+    let service = Service::start(config("wake")).unwrap();
+    let addr = service.addr();
+    let mut slowest = Duration::ZERO;
+    // After a job, the runner looks again at 20, 60, 140, 300, 620, 940 and
+    // 1260 ms. Submitting at 700 and 1000 ms lands 240 and 260 ms before its
+    // next look: without the wake-up those jobs would wait that long.
+    for pause in [700, 1000] {
+        thread::sleep(Duration::from_millis(pause));
+        let start = Instant::now();
+        let (_, body) = post(addr, "/jobs", r#"{"name":"quick","program":"true"}"#).unwrap();
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        loop {
+            let (_, job) = get(addr, &format!("/jobs/{id}")).unwrap();
+            if serde_json::from_str::<JobView>(&job).unwrap().state == "done" {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(2));
+        }
+        slowest = slowest.max(start.elapsed());
+    }
+    assert!(slowest < Duration::from_millis(150), "slowest: {slowest:?}");
+    service.stop();
+    service.wait().unwrap();
+}
