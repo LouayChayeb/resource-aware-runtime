@@ -247,8 +247,15 @@ impl Service {
                         &|| stop.load(Ordering::SeqCst),
                         false,
                         &mut |report| {
-                            if let Err(e) = history.record(run, std::slice::from_ref(report)) {
-                                eprintln!("raed: could not save job {}: {e}", report.id);
+                            // Twice: the first write after a database restart
+                            // hits the dead connection, which the pool then
+                            // replaces.
+                            let one = std::slice::from_ref(report);
+                            if let Err(e) = history
+                                .record(run, one)
+                                .or_else(|_| history.record(run, one))
+                            {
+                                eprintln!("raed: could not save job {} to history: {e}", report.id);
                             }
                         },
                     );
