@@ -43,6 +43,7 @@ Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (
 - **`raed` claims only as many jobs as it has workers**, so "running" is true; the price is about 1 ms of idle per job per worker.
 - **The queue limit is soft**: submissions arriving at the same moment can each see room, so the queue can overshoot it by a few.
 - **Groups are configured per `raed`.** Every `raed` sharing a PostgreSQL queue must get the same `--group` limits; a `raed` that doesn't know a group leaves its jobs alone.
+- **Idle `raed`s look for work every 320 ms at most.** A job submitted to the same `raed` wakes it at once; one submitted through another `raed` sharing the queue, or a delayed job coming due, can start up to 320 ms late. (PostgreSQL `LISTEN`/`NOTIFY` would remove that; not built.)
 - **A history write is retried once.** During a long outage of the history database, reports of jobs that finish are lost (the queue still records how each job ended).
 
 ## Layout
