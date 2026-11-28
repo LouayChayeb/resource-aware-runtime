@@ -120,8 +120,9 @@ fn main() {
     service.stop();
     match service.wait() {
         Ok(stats) => println!(
-            "raed: stopped. {} jobs succeeded, {} failed attempts, {} recovered",
-            stats.succeeded, stats.failed_attempts, stats.recovered
+            "raed: stopped. {} jobs succeeded, {} failed attempts, {} recovered, \
+             {} database errors waited out",
+            stats.succeeded, stats.failed_attempts, stats.recovered, stats.store_errors
         ),
         Err(e) => {
             eprintln!("raed: {e}");

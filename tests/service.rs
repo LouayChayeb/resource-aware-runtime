@@ -102,6 +102,21 @@ fn jobs_submitted_over_http_run_and_are_recorded() {
     let (_, metrics) = get(addr, "/metrics").unwrap();
     assert!(metrics.contains("runtime_jobs_finished_total{outcome=\"completed\"} 5"));
     assert!(metrics.contains("runtime_jobs_finished_total{outcome=\"failed\"} 2"));
+    // The durable queue's view, every state listed (zeros too).
+    for line in [
+        "raed_jobs{state=\"queued\"} 0",
+        "raed_jobs{state=\"running\"} 0",
+        "raed_jobs{state=\"done\"} 5",
+        "raed_jobs{state=\"failed\"} 1",
+        "raed_jobs{state=\"cancelled\"} 0",
+        "# TYPE raed_jobs gauge",
+    ] {
+        assert!(metrics.contains(line), "{line} missing in:\n{metrics}");
+    }
+    assert_eq!(
+        get(addr, "/health").unwrap(),
+        ("HTTP/1.1 200 OK".into(), "ok\n".into())
+    );
 
     service.stop();
     let stats = service.wait().unwrap();

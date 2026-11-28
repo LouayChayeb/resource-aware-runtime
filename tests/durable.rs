@@ -773,3 +773,182 @@ fn a_failed_job_can_be_retried_as_a_new_job() {
     );
     assert_eq!(q.retry(999).unwrap(), RetryOutcome::NotFound);
 }
+
+/// A queue whose database "goes down" while `down` is set: every call fails.
+struct Flaky {
+    inner: DurableQueue,
+    down: std::sync::atomic::AtomicBool,
+    failed_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Flaky {
+    fn check(&self) -> runtime::store::StoreResult<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.down.load(SeqCst) {
+            self.failed_calls.fetch_add(1, SeqCst);
+            return Err("database unreachable (test)".into());
+        }
+        Ok(())
+    }
+}
+
+impl JobQueue for Flaky {
+    fn backend(&self) -> &'static str {
+        "flaky"
+    }
+    fn enqueue_with(
+        &self,
+        name: &str,
+        spec: &ProcessSpec,
+        options: runtime::EnqueueOptions,
+    ) -> runtime::store::StoreResult<runtime::Enqueued> {
+        self.check()?;
+        self.inner.enqueue_with(name, spec, options)
+    }
+    fn claim(
+        &self,
+        limit: usize,
+    ) -> runtime::store::StoreResult<Vec<runtime::store::queue::ClaimedJob>> {
+        self.check()?;
+        self.inner.claim(limit)
+    }
+    fn complete(&self, id: i64, error: Option<&str>) -> runtime::store::StoreResult<bool> {
+        self.check()?;
+        self.inner.complete(id, error)
+    }
+    fn recover(&self) -> runtime::store::StoreResult<usize> {
+        self.check()?;
+        self.inner.recover()
+    }
+    fn counts(&self) -> runtime::store::StoreResult<Vec<(String, u64)>> {
+        self.check()?;
+        self.inner.counts()
+    }
+    fn list(
+        &self,
+        filter: &runtime::ListFilter,
+    ) -> runtime::store::StoreResult<Vec<runtime::store::queue::QueueEntry>> {
+        self.check()?;
+        JobQueue::list(&self.inner, filter)
+    }
+    fn entry(
+        &self,
+        id: i64,
+    ) -> runtime::store::StoreResult<Option<runtime::store::queue::QueueEntry>> {
+        self.check()?;
+        JobQueue::entry(&self.inner, id)
+    }
+    fn cancel(&self, id: i64) -> runtime::store::StoreResult<runtime::CancelOutcome> {
+        self.check()?;
+        JobQueue::cancel(&self.inner, id)
+    }
+    fn cancel_requested(&self, ids: &[i64]) -> runtime::store::StoreResult<Vec<i64>> {
+        self.check()?;
+        JobQueue::cancel_requested(&self.inner, ids)
+    }
+    fn retry(&self, id: i64) -> runtime::store::StoreResult<runtime::RetryOutcome> {
+        self.check()?;
+        self.inner.retry(id)
+    }
+    fn record_output(
+        &self,
+        id: i64,
+        output: &runtime::JobOutput,
+    ) -> runtime::store::StoreResult<bool> {
+        self.check()?;
+        self.inner.record_output(id, output)
+    }
+    fn output(&self, id: i64) -> runtime::store::StoreResult<Option<runtime::JobOutput>> {
+        self.check()?;
+        self.inner.output(id)
+    }
+    fn purge_finished(
+        &self,
+        older_than: std::time::Duration,
+    ) -> runtime::store::StoreResult<usize> {
+        self.check()?;
+        self.inner.purge_finished(older_than)
+    }
+}
+
+#[test]
+fn a_service_runner_waits_out_database_errors_and_loses_no_result() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::{Duration, Instant};
+    let q = Flaky {
+        inner: DurableQueue::open(temp_queue("flaky"), 3).unwrap(),
+        down: AtomicBool::new(false),
+        failed_calls: AtomicUsize::new(0),
+    };
+    // Jobs that are running when the database goes down and finish while
+    // it is down: their results must wait, not vanish.
+    for i in 0..3 {
+        q.enqueue(&format!("job {i}"), &sh("sleep 0.2")).unwrap();
+    }
+    let stop = AtomicBool::new(false);
+    let stats = thread::scope(|s| {
+        let runner = s.spawn(|| {
+            let mut pool = WorkerPool::new(4);
+            let stats = runtime::store::runner::serve_queue(
+                &q,
+                &mut pool,
+                4,
+                &|| stop.load(SeqCst),
+                false, // a service: survive errors
+                &mut |_| {},
+            );
+            pool.shutdown();
+            stats
+        });
+        // Wait until all three are running, then take the database away
+        // for longer than they need to finish.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while JobQueue::list(&q.inner, &Default::default())
+            .unwrap()
+            .iter()
+            .any(|j| j.state != "running")
+        {
+            assert!(Instant::now() < deadline, "jobs never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+        q.down.store(true, SeqCst);
+        thread::sleep(Duration::from_millis(700));
+        q.down.store(false, SeqCst);
+        // Back up: the results get saved.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while JobQueue::list(&q.inner, &Default::default())
+            .unwrap()
+            .iter()
+            .any(|j| j.state != "done")
+        {
+            assert!(Instant::now() < deadline, "results never saved");
+            thread::sleep(Duration::from_millis(20));
+        }
+        stop.store(true, SeqCst);
+        runner.join().unwrap()
+    })
+    .expect("a service runner doesn't stop on database errors");
+    assert!(
+        q.failed_calls.load(SeqCst) > 0,
+        "the database really was down"
+    );
+    assert!(stats.store_errors > 0);
+    assert_eq!(stats.succeeded, 3, "{stats:?}");
+    assert_eq!(stats.failed_attempts, 0, "each job ran once: {stats:?}");
+    let all = JobQueue::list(&q.inner, &Default::default()).unwrap();
+    assert!(all.iter().all(|j| j.attempts == 1), "{all:?}");
+}
+
+#[test]
+fn run_queue_still_returns_the_first_database_error() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    let q = Flaky {
+        inner: DurableQueue::open(temp_queue("flaky-batch"), 3).unwrap(),
+        down: AtomicBool::new(true),
+        failed_calls: AtomicUsize::new(0),
+    };
+    let mut pool = WorkerPool::new(1);
+    assert!(run_queue(&q, &mut pool, 1).is_err());
+    pool.shutdown();
+}

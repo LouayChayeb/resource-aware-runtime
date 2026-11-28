@@ -403,9 +403,15 @@ fn route(
     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
     let result: StoreResult<Response> = match (req.method.as_str(), path) {
         ("GET", "/") => Ok(Response::html(200, UI)),
-        ("GET", "/metrics") => Ok(metrics_route(req, metrics)),
+        ("GET", "/metrics") => Ok(with_queue_metrics(metrics_route(req, metrics), queue)),
         ("GET", "/health") if stopping => Ok(Response::text(503, "stopping\n")),
-        ("GET", "/health") => Ok(Response::text(200, "ok\n")),
+        // "ok" only if the database answers: a raed that can't reach its
+        // queue accepts nothing, and a load balancer should send traffic
+        // elsewhere.
+        ("GET", "/health") => Ok(match queue.queued() {
+            Ok(_) => Response::text(200, "ok\n"),
+            Err(e) => Response::text(503, format!("database unreachable: {e}\n")),
+        }),
         ("POST", _) if stopping => Ok(Response::text(503, "shutting down, not accepting jobs\n")),
         // A browser lets any web page send a "simple" POST (text/plain,
         // form data) to 127.0.0.1 without asking. Demanding JSON makes the
@@ -450,6 +456,33 @@ fn route(
         _ => Ok(Response::text(405, "method not allowed\n")),
     };
     result.unwrap_or_else(|e| Response::text(500, format!("{e}\n")))
+}
+
+/// Adds the durable queue's jobs per state to the pool's metrics. The pool
+/// only knows this process's jobs; the queue knows every job, including the
+/// ones other `raed`s run and the ones still waiting. Every state is listed,
+/// zeros too, so a series never disappears from a graph.
+fn with_queue_metrics(mut response: Response, queue: &dyn JobQueue) -> Response {
+    if response.status != 200 {
+        return response;
+    }
+    let counts: BTreeMap<String, u64> = match queue.counts() {
+        Ok(counts) => counts.into_iter().collect(),
+        Err(e) => {
+            eprintln!("raed: could not count jobs for /metrics: {e}");
+            return response;
+        }
+    };
+    response.body.push_str(
+        "# HELP raed_jobs Jobs in the durable queue, by state.\n# TYPE raed_jobs gauge\n",
+    );
+    for state in STATES {
+        let n = counts.get(state).copied().unwrap_or(0);
+        response
+            .body
+            .push_str(&format!("raed_jobs{{state=\"{state}\"}} {n}\n"));
+    }
+    response
 }
 
 fn priority_name(p: Priority) -> &'static str {

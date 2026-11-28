@@ -486,3 +486,31 @@ fn a_failed_or_cancelled_job_can_be_retried_as_a_new_job() {
     );
     assert_eq!(q.retry(999).unwrap(), RetryOutcome::NotFound);
 }
+
+#[test]
+fn a_queue_reconnects_after_its_connection_is_cut() {
+    let Some(s) = schema() else { return };
+    let q = queue(&s, Duration::from_secs(30));
+    let first = q.enqueue("before", &sh("true")).unwrap();
+    let pid = q.backend_pid().unwrap();
+    // What a PostgreSQL restart or a network cut does to the connection.
+    let mut admin = postgres::Client::connect(&database_url(), postgres::NoTls).unwrap();
+    admin
+        .execute("SELECT pg_terminate_backend($1)", &[&pid])
+        .unwrap();
+
+    // The query that finds the dead connection may fail; the next one
+    // reconnects (in the same schema) and works.
+    let mut errors = 0;
+    let second = loop {
+        match q.enqueue("after", &sh("true")) {
+            Ok(id) => break id,
+            Err(_) if errors == 0 => errors += 1,
+            Err(e) => panic!("still failing after reconnecting: {e}"),
+        }
+    };
+    assert!(second > first);
+    assert_ne!(q.backend_pid().unwrap(), pid, "a new connection");
+    let claimed: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(claimed, [first, second], "same schema, same jobs");
+}

@@ -91,6 +91,15 @@
       "targets": [
         { "refId": "A", "expr": "rate(runtime_job_allocated_bytes_total[30s])", "legendFormat": "allocated" }
       ]
+    },
+    {
+      "type": "timeseries",
+      "title": "raed: jobs in the durable queue, by state",
+      "gridPos": { "x": 0, "y": 32, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "raed_jobs{state=~\"queued|running\"}", "legendFormat": "{{state}}" }
+      ]
     }
   ]
 }

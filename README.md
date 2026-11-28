@@ -128,6 +128,11 @@ come back at once.
 answers 503 with `Retry-After: 5` instead of letting every job's wait grow without end. It is a
 soft limit: submissions arriving at the same moment can overshoot it slightly.
 
+**Database outages.** If the database stops answering (PostgreSQL restarting, the network
+cut), `raed` keeps running: `/health` says 503, the runner waits (100 ms, doubling up to 5 s) and
+keeps finished results until it can save them, and the PostgreSQL connection is replaced on the
+next try. `/metrics` also shows jobs per state from the queue (`raed_jobs{state=...}`).
+
 **Slow clients.** 8 threads answer requests; a request must arrive whole within 5 s (408
 otherwise), and when all threads are busy and 32 connections already wait, new ones get 503 at
 once. One stalled or trickling client can't stop the others.

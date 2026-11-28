@@ -20,7 +20,7 @@
 //!   rejected. That check is called fencing. The job still ran twice:
 //!   at-least-once, as with every queue.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use postgres::{Client, NoTls};
@@ -107,7 +107,11 @@ const MIGRATIONS: &[&str] = &[
 ];
 
 pub struct PgQueue {
+    /// Replaced by `client()` when the server closed it (restart, network
+    /// cut): one query fails, the next one reconnects.
     client: Mutex<Client>,
+    url: String,
+    schema: String,
     /// Unique per queue handle: machine, process, and time it was created.
     runner: String,
     lease: Duration,
@@ -162,6 +166,8 @@ impl PgQueue {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         Ok(PgQueue {
             client: Mutex::new(client),
+            url: url.to_string(),
+            schema: schema.to_string(),
             runner: format!("{}:{}:{nanos}", host.trim(), std::process::id()),
             lease,
             max_attempts,
@@ -179,9 +185,34 @@ impl PgQueue {
         &self.runner
     }
 
+    /// The server process serving this queue's connection, for tests that
+    /// cut it (`pg_terminate_backend`).
+    #[doc(hidden)]
+    pub fn backend_pid(&self) -> StoreResult<i32> {
+        Ok(self
+            .client()?
+            .query_one("SELECT pg_backend_pid()", &[])?
+            .get(0))
+    }
+
+    /// The connection, reconnected first if the server closed it. The
+    /// postgres crate notices a dead connection only when a query fails, so
+    /// the query that finds it still fails; the next one gets a new
+    /// connection. The runner identity stays the same, so this queue keeps
+    /// its leases.
+    fn client(&self) -> StoreResult<MutexGuard<'_, Client>> {
+        let mut client = self.client.lock().expect("a query panicked");
+        if client.is_closed() {
+            let mut fresh = Client::connect(&self.url, NoTls)?;
+            fresh.batch_execute(&format!("SET search_path TO {}", self.schema))?;
+            *client = fresh;
+        }
+        Ok(client)
+    }
+
     /// State and attempts of one job, for inspection.
     pub fn state_of(&self, id: i64) -> StoreResult<Option<(String, u32, Option<String>)>> {
-        let row = self.client.lock().unwrap().query_opt(
+        let row = self.client()?.query_opt(
             "SELECT state, attempts, last_error FROM queue_jobs WHERE id = $1",
             &[&id],
         )?;
@@ -215,7 +246,7 @@ impl JobQueue for PgQueue {
         } = options;
         let delay_secs: Option<f64> = delay.map(|d| d.as_secs_f64());
         let l = &spec.limits;
-        let mut client = self.client.lock().unwrap();
+        let mut client = self.client()?;
         // The job and its dependencies are saved together or not at all.
         let mut tx = client.transaction()?;
         let row = tx.query_opt(
@@ -267,7 +298,7 @@ impl JobQueue for PgQueue {
     }
 
     fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>> {
-        let mut client = self.client.lock().unwrap();
+        let mut client = self.client()?;
         // A job waiting for one that failed or was cancelled can never run:
         // fail it now (see `dependency_failed_sql`).
         client.batch_execute(&dependency_failed_sql("queue_jobs"))?;
@@ -319,7 +350,7 @@ impl JobQueue for PgQueue {
     /// A retried job waits as described in `Backoff`, measured on the
     /// database's clock like every other time in this queue.
     fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<bool> {
-        let changed = self.client.lock().unwrap().execute(
+        let changed = self.client()?.execute(
             "UPDATE queue_jobs
                 SET runner = NULL, lease_until = NULL, last_error = $3,
                     run_after = CASE
@@ -349,7 +380,7 @@ impl JobQueue for PgQueue {
 
     /// Puts back every job whose lease has run out.
     fn recover(&self) -> StoreResult<usize> {
-        let changed = self.client.lock().unwrap().execute(
+        let changed = self.client()?.execute(
             "UPDATE queue_jobs
                 SET last_error = 'lease of ' || runner || ' expired',
                     runner = NULL, lease_until = NULL,
@@ -366,7 +397,7 @@ impl JobQueue for PgQueue {
         if ids.is_empty() {
             return Ok(());
         }
-        self.client.lock().unwrap().execute(
+        self.client()?.execute(
             "UPDATE queue_jobs SET lease_until = now() + make_interval(secs => $3)
               WHERE id = ANY($1) AND runner = $2 AND state = 'running'",
             &[&ids, &self.runner, &self.lease.as_secs_f64()],
@@ -380,7 +411,7 @@ impl JobQueue for PgQueue {
     }
 
     fn list(&self, f: &ListFilter) -> StoreResult<Vec<QueueEntry>> {
-        let mut client = self.client.lock().unwrap();
+        let mut client = self.client()?;
         // Direction and comparison come from a fixed pair, not user text.
         let (order, cursor) = if f.newest_first {
             ("DESC", "id < $2")
@@ -415,7 +446,7 @@ impl JobQueue for PgQueue {
     }
 
     fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>> {
-        let mut client = self.client.lock().unwrap();
+        let mut client = self.client()?;
         let row = client.query_opt(
             "SELECT id, name, state, attempts, last_error,
                     (extract(epoch FROM run_after) * 1000)::bigint, priority
@@ -437,7 +468,7 @@ impl JobQueue for PgQueue {
     /// moment sees either the queued job (and skips it once cancelled) or the
     /// running one (flagged for it).
     fn cancel(&self, id: i64) -> StoreResult<CancelOutcome> {
-        let row = self.client.lock().unwrap().query_opt(
+        let row = self.client()?.query_opt(
             // In SET, `state` is the value before this update.
             "UPDATE queue_jobs SET
                 last_error = CASE WHEN state = 'queued' THEN 'cancelled before it ran'
@@ -455,7 +486,7 @@ impl JobQueue for PgQueue {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = self.client.lock().unwrap().query(
+        let rows = self.client()?.query(
             "SELECT id FROM queue_jobs
               WHERE id = ANY($1) AND runner = $2 AND state = 'running' AND cancel_requested",
             &[&ids, &self.runner],
@@ -465,7 +496,7 @@ impl JobQueue for PgQueue {
 
     /// `queued_ms` takes its default: the database's clock, like `run_after`.
     fn retry(&self, id: i64) -> StoreResult<RetryOutcome> {
-        let row = self.client.lock().unwrap().query_opt(
+        let row = self.client()?.query_opt(
             &format!(
                 "INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds,
                                          wall_timeout_ms, cg_memory_max, cg_cpu_percent,
@@ -481,7 +512,7 @@ impl JobQueue for PgQueue {
     }
 
     fn record_output(&self, id: i64, o: &JobOutput) -> StoreResult<bool> {
-        let changed = self.client.lock().unwrap().execute(
+        let changed = self.client()?.execute(
             "UPDATE queue_jobs
                 SET stdout = $2, stderr = $3, ran_ms = $4, cpu_ms = $5, max_rss_bytes = $6
               WHERE id = $1 AND runner = $7 AND state = 'running'",
@@ -499,7 +530,7 @@ impl JobQueue for PgQueue {
     }
 
     fn output(&self, id: i64) -> StoreResult<Option<JobOutput>> {
-        let row = self.client.lock().unwrap().query_opt(
+        let row = self.client()?.query_opt(
             "SELECT stdout, stderr, ran_ms, cpu_ms, max_rss_bytes FROM queue_jobs
               WHERE id = $1 AND ran_ms IS NOT NULL",
             &[&id],
@@ -517,7 +548,7 @@ impl JobQueue for PgQueue {
     /// jobs. Foreign keys are checked at the end of the statement, after
     /// both deletes.
     fn purge_finished(&self, older_than: Duration) -> StoreResult<usize> {
-        let deleted = self.client.lock().unwrap().execute(
+        let deleted = self.client()?.execute(
             "WITH old AS (
                  SELECT id FROM queue_jobs j
                   WHERE j.state IN ('done', 'failed', 'cancelled')
@@ -535,7 +566,7 @@ impl JobQueue for PgQueue {
     }
 
     fn counts(&self) -> StoreResult<Vec<(String, u64)>> {
-        let rows = self.client.lock().unwrap().query(
+        let rows = self.client()?.query(
             "SELECT state, COUNT(*) FROM queue_jobs GROUP BY state ORDER BY state",
             &[],
         )?;
@@ -546,7 +577,7 @@ impl JobQueue for PgQueue {
     }
 
     fn queued(&self) -> StoreResult<u64> {
-        let row = self.client.lock().unwrap().query_one(
+        let row = self.client()?.query_one(
             "SELECT COUNT(*) FROM queue_jobs WHERE state = 'queued'",
             &[],
         )?;
