@@ -74,6 +74,10 @@ pub struct ServiceConfig {
     /// Delete finished jobs this long after they finished (except ones a
     /// waiting job still depends on). `None`: keep them forever.
     pub retention: Option<Duration>,
+    /// Refuse new jobs (503 with `Retry-After`) while this many are already
+    /// waiting. `None`: no limit. A soft limit: requests arriving at the same
+    /// moment can each see room and all get in.
+    pub max_queued: Option<u64>,
     /// With a token, every `/jobs` request must send `Authorization: Bearer
     /// <token>`. Without one, raed only answers requests addressed to this
     /// machine (`Host: localhost`, `127.0.0.1` or `[::1]`) and refuses to
@@ -268,11 +272,12 @@ impl Service {
         let http = {
             let stop = Arc::clone(&stop);
             let token = config.token.clone();
+            let max_queued = config.max_queued;
             HttpServer::start(&config.listen, move |req| {
                 if let Some(denied) = check_access(req, token.as_deref()) {
                     return denied;
                 }
-                route(req, &*queue, &metrics, &stop)
+                route(req, &*queue, &metrics, &stop, max_queued)
             })?
         };
 
@@ -391,6 +396,7 @@ fn route(
     queue: &dyn JobQueue,
     metrics: &MetricsHandle,
     stop: &AtomicBool,
+    max_queued: Option<u64>,
 ) -> Response {
     let stopping = stop.load(Ordering::SeqCst);
     // "/jobs?state=failed&limit=50" -> path "/jobs", query "state=failed&limit=50"
@@ -411,7 +417,7 @@ fn route(
             415,
             "send the job as JSON (Content-Type: application/json)\n",
         )),
-        ("POST", "/jobs") => submit(req, queue),
+        ("POST", "/jobs") => submit(req, queue, max_queued),
         ("GET", "/jobs") => list_jobs(query, queue),
         ("GET", "/jobs/counts") => queue.counts().map(|counts| {
             Response::json(200, &counts.into_iter().collect::<BTreeMap<String, u64>>())
@@ -518,13 +524,22 @@ fn job_output(id: &str, queue: &dyn JobQueue) -> StoreResult<Response> {
     })
 }
 
+/// `Retry-After` sent with "queue full".
+const QUEUE_FULL_RETRY_SECS: u32 = 5;
+
 /// Longest `Idempotency-Key` accepted.
 const MAX_KEY_LEN: usize = 200;
 
 /// `POST /jobs`. With an `Idempotency-Key` header, sending the same request
 /// again (say, after a timeout, not knowing whether the first one arrived)
 /// creates nothing new: 201 the first time, then 200 with the same id.
-fn submit(req: &Request, queue: &dyn JobQueue) -> StoreResult<Response> {
+///
+/// 503 with `Retry-After` while `max_queued` jobs are waiting: the client
+/// learns at once that it must slow down, instead of the queue (and every
+/// job's wait) growing without end. A job with a key that was accepted
+/// before is refused too while the queue is full; asking again later
+/// returns its id.
+fn submit(req: &Request, queue: &dyn JobQueue, max_queued: Option<u64>) -> StoreResult<Response> {
     let key = req.header("idempotency-key");
     if key.is_some_and(|k| k.is_empty() || k.len() > MAX_KEY_LEN) {
         return Ok(Response::text(
@@ -575,6 +590,17 @@ fn submit(req: &Request, queue: &dyn JobQueue) -> StoreResult<Response> {
                 400,
                 format!("job {dep} in \"after\" doesn't exist\n"),
             ));
+        }
+    }
+    // Checked last, so a broken request gets its 400 even when full.
+    if let Some(max) = max_queued {
+        let waiting = queue.queued()?;
+        if waiting >= max {
+            return Ok(Response::text(
+                503,
+                format!("queue full: {waiting} jobs waiting (limit {max}), try again later\n"),
+            )
+            .retry_after(QUEUE_FULL_RETRY_SECS));
         }
     }
     let spec = ProcessSpec {

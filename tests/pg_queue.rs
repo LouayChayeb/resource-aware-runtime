@@ -182,7 +182,9 @@ fn cancelling_works_across_runners() {
     let api = queue(&s, Duration::from_secs(30)); // e.g. another raed
     let queued = api.enqueue("queued", &sh("true")).unwrap();
     let running = api.enqueue("running", &sh("sleep 30")).unwrap();
+    assert_eq!(api.queued().unwrap(), 2);
     assert_eq!(api.cancel(queued).unwrap(), CancelOutcome::Cancelled);
+    assert_eq!(api.queued().unwrap(), 1);
     let claimed: Vec<i64> = runner.claim(10).unwrap().iter().map(|j| j.id).collect();
     assert_eq!(claimed, [running]);
 

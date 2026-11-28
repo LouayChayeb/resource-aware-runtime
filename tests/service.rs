@@ -23,6 +23,7 @@ fn config(name: &str) -> ServiceConfig {
         token: None,
         retry_backoff: Duration::ZERO,
         retention: None,
+        max_queued: None,
     }
 }
 
@@ -173,6 +174,7 @@ fn two_services_share_one_postgres_queue() {
         token: None,
         retry_backoff: Duration::ZERO,
         retention: None,
+        max_queued: None,
     };
     let a = match Service::start(pg("127.0.0.1:0")) {
         Ok(s) => s,
@@ -359,6 +361,21 @@ fn status_of(
     headers: &str,
     body: &str,
 ) -> String {
+    raw_request(addr, method, path, headers, body)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Sends one raw HTTP request; returns the whole answer, headers included.
+fn raw_request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &str,
+) -> String {
     use std::io::{Read, Write};
     let mut stream = std::net::TcpStream::connect(addr).unwrap();
     write!(
@@ -370,7 +387,7 @@ fn status_of(
     .unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
-    answer.lines().next().unwrap_or("").to_string()
+    answer
 }
 
 #[test]
@@ -803,6 +820,56 @@ fn jobs_can_be_submitted_with_a_priority() {
     assert_eq!(
         post(addr, "/jobs", bad).unwrap().0,
         "HTTP/1.1 400 Bad Request"
+    );
+    service.stop();
+    service.wait().unwrap();
+}
+
+#[test]
+fn a_full_queue_refuses_new_jobs_until_there_is_room() {
+    let cfg = ServiceConfig {
+        max_queued: Some(2),
+        ..config("full")
+    };
+    let service = Service::start(cfg).unwrap();
+    let addr = service.addr();
+    let host = format!("Host: {addr}\r\n");
+    // Delayed jobs stay queued, so the queue fills up and stays full.
+    let waiting = r#"{"name":"waits","program":"true","delay_ms":600000}"#;
+    for _ in 0..2 {
+        assert_eq!(
+            post(addr, "/jobs", waiting).unwrap().0,
+            "HTTP/1.1 201 Created"
+        );
+    }
+    let answer = raw_request(addr, "POST", "/jobs", &host, waiting);
+    assert!(
+        answer.starts_with("HTTP/1.1 503 Service Unavailable"),
+        "{answer}"
+    );
+    assert!(answer.contains("Retry-After: 5\r\n"), "{answer}");
+    assert!(
+        answer.contains("queue full: 2 jobs waiting (limit 2)"),
+        "{answer}"
+    );
+    // A broken job still learns what is wrong with it.
+    assert_eq!(
+        post(addr, "/jobs", r#"{"name":""}"#).unwrap().0,
+        "HTTP/1.1 400 Bad Request"
+    );
+
+    // Cancelling one makes room for one.
+    let first = jobs(&service)[0].id;
+    let (status, _) =
+        runtime::measure::http::request(addr, "DELETE", &format!("/jobs/{first}"), "").unwrap();
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        post(addr, "/jobs", waiting).unwrap().0,
+        "HTTP/1.1 201 Created"
+    );
+    assert_eq!(
+        post(addr, "/jobs", waiting).unwrap().0,
+        "HTTP/1.1 503 Service Unavailable"
     );
     service.stop();
     service.wait().unwrap();

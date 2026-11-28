@@ -10,6 +10,8 @@
 //!                                            doubling after each failure, at most 5 min
 //!         [--retention-days N]               delete jobs N days after they finish
 //!                                            (default 7; 0 keeps them forever)
+//!         [--max-queued N]                   refuse new jobs (503) while N are waiting
+//!                                            (default 100000; 0: no limit)
 //!         [--token TOKEN]                    require `Authorization: Bearer TOKEN` on /jobs
 //!                                            (or set RAE_TOKEN, which `ps` can't show)
 //!
@@ -75,6 +77,12 @@ fn main() {
         {
             0 => None,
             days => Some(Duration::from_secs(days * 24 * 3600)),
+        },
+        max_queued: match option("--max-queued")
+            .map_or(100_000, |n| n.parse().expect("--max-queued"))
+        {
+            0 => None,
+            n => Some(n),
         },
         // Prefer the environment: every user on the machine can read another
         // process's command line, not its environment.

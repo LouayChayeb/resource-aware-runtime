@@ -127,6 +127,15 @@ pub trait JobQueue: Send + Sync {
     }
     /// Number of jobs per state, sorted by state.
     fn counts(&self) -> StoreResult<Vec<(String, u64)>>;
+    /// Number of jobs waiting to run (state `queued`, delayed and blocked
+    /// ones included).
+    fn queued(&self) -> StoreResult<u64> {
+        Ok(self
+            .counts()?
+            .into_iter()
+            .find(|(state, _)| state == "queued")
+            .map_or(0, |(_, n)| n))
+    }
     /// Every job, oldest first.
     fn entries(&self) -> StoreResult<Vec<QueueEntry>> {
         self.list(&ListFilter::default())
@@ -870,6 +879,16 @@ impl JobQueue for DurableQueue {
     }
     fn counts(&self) -> StoreResult<Vec<(String, u64)>> {
         DurableQueue::counts(self)
+    }
+    /// Counted on the `(state, id)` index, without reading the jobs.
+    fn queued(&self) -> StoreResult<u64> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE state = 'queued'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
     }
     fn list(&self, filter: &ListFilter) -> StoreResult<Vec<QueueEntry>> {
         DurableQueue::list(self, filter)

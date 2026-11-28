@@ -53,31 +53,40 @@ pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
     pub body: String,
+    /// Sent as `Retry-After: <seconds>`: when it is worth asking again.
+    pub retry_after: Option<u32>,
 }
 
 impl Response {
-    pub fn text(status: u16, body: impl Into<String>) -> Self {
+    pub fn new(status: u16, content_type: &'static str, body: impl Into<String>) -> Self {
         Response {
             status,
-            content_type: "text/plain; charset=utf-8",
+            content_type,
             body: body.into(),
+            retry_after: None,
         }
+    }
+
+    pub fn text(status: u16, body: impl Into<String>) -> Self {
+        Response::new(status, "text/plain; charset=utf-8", body)
     }
 
     pub fn json(status: u16, value: &impl serde::Serialize) -> Self {
-        Response {
+        Response::new(
             status,
-            content_type: "application/json",
-            body: serde_json::to_string_pretty(value).unwrap_or_default() + "\n",
-        }
+            "application/json",
+            serde_json::to_string_pretty(value).unwrap_or_default() + "\n",
+        )
     }
 
     pub fn html(status: u16, body: impl Into<String>) -> Self {
-        Response {
-            status,
-            content_type: "text/html; charset=utf-8",
-            body: body.into(),
-        }
+        Response::new(status, "text/html; charset=utf-8", body)
+    }
+
+    /// Adds `Retry-After: <seconds>`.
+    pub fn retry_after(mut self, seconds: u32) -> Self {
+        self.retry_after = Some(seconds);
+        self
     }
 
     pub fn not_found() -> Self {
@@ -178,11 +187,7 @@ impl MetricsServer {
 /// Answers `GET /metrics`; anything else is 404 (or 405 for non-GET).
 pub fn metrics_route(req: &Request, metrics: &MetricsHandle) -> Response {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/metrics") => Response {
-            status: 200,
-            content_type: PROMETHEUS_TEXT,
-            body: metrics.render(),
-        },
+        ("GET", "/metrics") => Response::new(200, PROMETHEUS_TEXT, metrics.render()),
         ("GET", _) => Response::text(404, "try /metrics\n"),
         _ => Response::text(405, "only GET\n"),
     }
@@ -250,9 +255,14 @@ fn serve(mut stream: TcpStream, handler: &impl Fn(&Request) -> Response) -> io::
         })
     };
 
+    let retry_after = response
+        .retry_after
+        .map(|s| format!("Retry-After: {s}\r\n"))
+        .unwrap_or_default();
     write!(
         stream,
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{retry_after}\
+         Connection: close\r\n\r\n{}",
         response.status,
         reason(response.status),
         response.content_type,

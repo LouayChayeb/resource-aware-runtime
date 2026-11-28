@@ -526,6 +526,14 @@ impl JobQueue for PgQueue {
             .map(|r| (r.get(0), r.get::<_, i64>(1) as u64))
             .collect())
     }
+
+    fn queued(&self) -> StoreResult<u64> {
+        let row = self.client.lock().unwrap().query_one(
+            "SELECT COUNT(*) FROM queue_jobs WHERE state = 'queued'",
+            &[],
+        )?;
+        Ok(row.get::<_, i64>(0) as u64)
+    }
 }
 
 fn entry_from_row(r: &postgres::Row) -> QueueEntry {
