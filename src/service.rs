@@ -521,6 +521,7 @@ fn route(
         ("POST", "/jobs") => submit(req, queue, admission),
         ("POST", _) if path.starts_with("/jobs/") && path.ends_with("/retry") => retry(
             &path["/jobs/".len()..path.len() - "/retry".len()],
+            req,
             queue,
             admission.max_queued,
         ),
@@ -684,6 +685,18 @@ fn job_output(id: &str, queue: &dyn JobQueue) -> StoreResult<Response> {
     })
 }
 
+/// The `Idempotency-Key` header, if any, or the 400 for a bad one.
+fn idempotency_key(req: &Request) -> Result<Option<&str>, Response> {
+    let key = req.header("idempotency-key");
+    if key.is_some_and(|k| k.is_empty() || k.len() > MAX_KEY_LEN) {
+        return Err(Response::text(
+            400,
+            format!("Idempotency-Key must be 1 to {MAX_KEY_LEN} characters\n"),
+        ));
+    }
+    Ok(key)
+}
+
 /// `Retry-After` sent with "queue full".
 const QUEUE_FULL_RETRY_SECS: u32 = 5;
 
@@ -700,13 +713,10 @@ const MAX_KEY_LEN: usize = 200;
 /// before is refused too while the queue is full; asking again later
 /// returns its id.
 fn submit(req: &Request, queue: &dyn JobQueue, admission: &Admission) -> StoreResult<Response> {
-    let key = req.header("idempotency-key");
-    if key.is_some_and(|k| k.is_empty() || k.len() > MAX_KEY_LEN) {
-        return Ok(Response::text(
-            400,
-            format!("Idempotency-Key must be 1 to {MAX_KEY_LEN} characters\n"),
-        ));
-    }
+    let key = match idempotency_key(req) {
+        Ok(key) => key,
+        Err(bad) => return Ok(bad),
+    };
     let job: SubmitJob = match serde_json::from_slice(&req.body) {
         Ok(job) => job,
         Err(e) => return Ok(Response::text(400, format!("invalid job: {e}\n"))),
@@ -817,9 +827,18 @@ fn queue_full(queue: &dyn JobQueue, max_queued: Option<u64>) -> StoreResult<Opti
 /// `POST /jobs/{id}/retry`: runs a failed or cancelled job again as a new
 /// job. 201 and the new id; 409 if the job is queued, running or done; 404
 /// if there is no such job. The old job keeps its error and output.
-fn retry(id: &str, queue: &dyn JobQueue, max_queued: Option<u64>) -> StoreResult<Response> {
+fn retry(
+    id: &str,
+    req: &Request,
+    queue: &dyn JobQueue,
+    max_queued: Option<u64>,
+) -> StoreResult<Response> {
     let Ok(id) = id.parse::<i64>() else {
         return Ok(Response::text(400, "job id must be a number\n"));
+    };
+    let key = match idempotency_key(req) {
+        Ok(key) => key,
+        Err(bad) => return Ok(bad),
     };
     if let Some(full) = queue_full(queue, max_queued)? {
         return Ok(full);
@@ -829,14 +848,19 @@ fn retry(id: &str, queue: &dyn JobQueue, max_queued: Option<u64>) -> StoreResult
         id: i64,
         retry_of: i64,
     }
-    Ok(match queue.retry(id)? {
-        RetryOutcome::Queued(new) => Response::json(
-            201,
+    let created = |status, new| {
+        Response::json(
+            status,
             &Created {
                 id: new,
                 retry_of: id,
             },
-        ),
+        )
+    };
+    Ok(match queue.retry_keyed(id, key)? {
+        RetryOutcome::Queued(new) => created(201, new),
+        // Same key as an earlier request: that request's job, nothing new.
+        RetryOutcome::Existing(job) => created(200, job),
         RetryOutcome::NotRetryable(state) => Response::text(
             409,
             format!("job {id} is {state}; only failed or cancelled jobs can be retried\n"),

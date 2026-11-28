@@ -846,9 +846,13 @@ impl JobQueue for Flaky {
         self.check()?;
         JobQueue::cancel_requested(&self.inner, ids)
     }
-    fn retry(&self, id: i64) -> runtime::store::StoreResult<runtime::RetryOutcome> {
+    fn retry_keyed(
+        &self,
+        id: i64,
+        key: Option<&str>,
+    ) -> runtime::store::StoreResult<runtime::RetryOutcome> {
         self.check()?;
-        self.inner.retry(id)
+        self.inner.retry_keyed(id, key)
     }
     fn record_output(
         &self,
@@ -1024,4 +1028,24 @@ fn a_full_group_does_not_block_jobs_behind_it() {
     assert_eq!(q.claim(1).unwrap()[0].name, "gpu 0");
     // gpu is full: the 19 gpu jobs ahead of "plain" are not even candidates.
     assert_eq!(q.claim(1).unwrap()[0].id, plain);
+}
+
+#[test]
+fn a_repeated_retry_with_the_same_key_creates_one_job() {
+    use runtime::RetryOutcome;
+    let q = DurableQueue::open(temp_queue("retry-key"), 1).unwrap();
+    let old = q.enqueue("flaky", &sh("exit 1")).unwrap();
+    q.claim(1).unwrap();
+    q.complete(old, Some("exited with code 1")).unwrap();
+    let RetryOutcome::Queued(new) = q.retry_keyed(old, Some("retry-17")).unwrap() else {
+        panic!("first retry creates a job")
+    };
+    // The client never saw the answer and asks again.
+    assert_eq!(
+        q.retry_keyed(old, Some("retry-17")).unwrap(),
+        RetryOutcome::Existing(new)
+    );
+    // Without a key, every retry is a new job.
+    assert!(matches!(q.retry(old).unwrap(), RetryOutcome::Queued(n) if n != new));
+    assert_eq!(q.queued().unwrap(), 2);
 }

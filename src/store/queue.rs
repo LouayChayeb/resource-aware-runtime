@@ -157,7 +157,14 @@ pub trait JobQueue: Send + Sync {
     /// old job stays as it was, so its error and output are kept. Its
     /// dependencies and idempotency key are not copied: the jobs it waited
     /// for have finished, and the key still means the old job.
-    fn retry(&self, id: i64) -> StoreResult<RetryOutcome>;
+    fn retry(&self, id: i64) -> StoreResult<RetryOutcome> {
+        self.retry_keyed(id, None)
+    }
+    /// Like `retry`, with an idempotency key (as for `enqueue_keyed`): if a
+    /// job with this key exists, nothing is added and its id comes back as
+    /// `RetryOutcome::Existing`, so a client that repeats a retry it never
+    /// got an answer for doesn't create a second copy.
+    fn retry_keyed(&self, id: i64, key: Option<&str>) -> StoreResult<RetryOutcome>;
     /// Saves what the job's attempt printed and used. Only the runner that
     /// still owns the job may (the same fencing as `complete`): `false` if it
     /// was taken over meanwhile.
@@ -241,6 +248,8 @@ pub enum RetryOutcome {
     /// A new job with the same name, program, arguments, limits and
     /// priority was queued; this is its id.
     Queued(i64),
+    /// The idempotency key was used before: that job's id, nothing new.
+    Existing(i64),
     /// The job is in this state (queued, running, done), so there is nothing
     /// to retry.
     NotRetryable(String),
@@ -1075,25 +1084,39 @@ impl JobQueue for DurableQueue {
     fn cancel_requested(&self, ids: &[i64]) -> StoreResult<Vec<i64>> {
         DurableQueue::cancel_requested(self, ids)
     }
-    fn retry(&self, id: i64) -> StoreResult<RetryOutcome> {
-        let new_id = {
+    fn retry_keyed(&self, id: i64, key: Option<&str>) -> StoreResult<RetryOutcome> {
+        let (new_id, existing) = {
             let conn = self.conn.lock().unwrap();
-            conn.query_row(
-                &format!(
-                    "INSERT INTO jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                                       cg_memory_max, cg_cpu_percent, cg_max_pids, priority,
-                                       grp, queued_ms)
-                     SELECT name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                            cg_memory_max, cg_cpu_percent, cg_max_pids, priority, grp, ?2
-                       FROM jobs WHERE id = ?1 AND {RETRYABLE}
-                     RETURNING id"
-                ),
-                params![id, now_ms()],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
+            let new_id = conn
+                .query_row(
+                    &format!(
+                        "INSERT INTO jobs (name, program, args, memory, cpu_seconds,
+                                           wall_timeout_ms, cg_memory_max, cg_cpu_percent,
+                                           cg_max_pids, priority, grp, queued_ms, idem_key)
+                         SELECT name, program, args, memory, cpu_seconds, wall_timeout_ms,
+                                cg_memory_max, cg_cpu_percent, cg_max_pids, priority, grp, ?2, ?3
+                           FROM jobs WHERE id = ?1 AND {RETRYABLE}
+                         ON CONFLICT (idem_key) DO NOTHING
+                         RETURNING id"
+                    ),
+                    params![id, now_ms(), key],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?;
+            let existing = match (new_id, key) {
+                (None, Some(key)) => conn
+                    .query_row("SELECT id FROM jobs WHERE idem_key = ?1", [key], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .optional()?,
+                _ => None,
+            };
+            (new_id, existing)
         };
-        RetryOutcome::from_insert(new_id, || JobQueue::entry(self, id))
+        match existing {
+            Some(job) => Ok(RetryOutcome::Existing(job)),
+            None => RetryOutcome::from_insert(new_id, || JobQueue::entry(self, id)),
+        }
     }
     fn record_output(&self, id: i64, o: &JobOutput) -> StoreResult<bool> {
         let changed = self.conn.lock().unwrap().execute(

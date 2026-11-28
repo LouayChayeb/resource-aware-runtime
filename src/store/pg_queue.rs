@@ -597,20 +597,35 @@ impl JobQueue for PgQueue {
     }
 
     /// `queued_ms` takes its default: the database's clock, like `run_after`.
-    fn retry(&self, id: i64) -> StoreResult<RetryOutcome> {
-        let row = self.client()?.query_opt(
-            &format!(
-                "INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds,
-                                         wall_timeout_ms, cg_memory_max, cg_cpu_percent,
-                                         cg_max_pids, priority, grp)
-                 SELECT name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                        cg_memory_max, cg_cpu_percent, cg_max_pids, priority, grp
-                   FROM queue_jobs WHERE id = $1 AND {RETRYABLE}
-                 RETURNING id"
-            ),
-            &[&id],
-        )?;
-        RetryOutcome::from_insert(row.map(|r| r.get(0)), || self.entry(id))
+    /// Same-key retries arriving together: PostgreSQL makes the second
+    /// insert wait for the first to commit, then do nothing; the SELECT
+    /// after it sees the winner (as in `enqueue_with`).
+    fn retry_keyed(&self, id: i64, key: Option<&str>) -> StoreResult<RetryOutcome> {
+        let mut client = self.client()?;
+        let new_id: Option<i64> = client
+            .query_opt(
+                &format!(
+                    "INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds,
+                                             wall_timeout_ms, cg_memory_max, cg_cpu_percent,
+                                             cg_max_pids, priority, grp, idem_key)
+                     SELECT name, program, args, memory, cpu_seconds, wall_timeout_ms,
+                            cg_memory_max, cg_cpu_percent, cg_max_pids, priority, grp, $2
+                       FROM queue_jobs WHERE id = $1 AND {RETRYABLE}
+                     ON CONFLICT (idem_key) DO NOTHING
+                     RETURNING id"
+                ),
+                &[&id, &key],
+            )?
+            .map(|r| r.get(0));
+        if new_id.is_none()
+            && let Some(key) = key
+            && let Some(row) =
+                client.query_opt("SELECT id FROM queue_jobs WHERE idem_key = $1", &[&key])?
+        {
+            return Ok(RetryOutcome::Existing(row.get(0)));
+        }
+        drop(client);
+        RetryOutcome::from_insert(new_id, || self.entry(id))
     }
 
     fn record_output(&self, id: i64, o: &JobOutput) -> StoreResult<bool> {

@@ -111,6 +111,7 @@ curl -X DELETE localhost:7878/jobs/2   # cancel: 200 if it was queued, 202 if ru
                                         #  within ~0.1 s), 409 if already finished
 curl --json '{}' localhost:7878/jobs/2/retry   # run a failed or cancelled job again, as a new
                                                #  job (201, its id); the old one keeps its error
+                                               #  (an Idempotency-Key works here too)
 curl localhost:7878/metrics             # Prometheus metrics
 ```
 

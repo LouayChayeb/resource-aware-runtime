@@ -1070,3 +1070,29 @@ fn jobs_in_a_group_take_turns() {
     service.stop();
     service.wait().unwrap();
 }
+
+#[test]
+fn a_retry_sent_twice_with_an_idempotency_key_creates_one_job() {
+    let service = Service::start(config("retry-key")).unwrap();
+    let addr = service.addr();
+    let (_, body) = post(addr, "/jobs", r#"{"name":"flaky","program":"false"}"#).unwrap();
+    let old = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    wait_until_settled(&service);
+    let headers = format!("Host: {addr}\r\nIdempotency-Key: retry-{old}\r\n");
+    let path = format!("/jobs/{old}/retry");
+    let first = raw_request(addr, "POST", &path, &headers, "{}");
+    let again = raw_request(addr, "POST", &path, &headers, "{}");
+    assert!(first.starts_with("HTTP/1.1 201 Created"), "{first}");
+    assert!(again.starts_with("HTTP/1.1 200 OK"), "{again}");
+    let id = |answer: &str| {
+        let body = answer.split_once("\r\n\r\n").unwrap().1;
+        serde_json::from_str::<serde_json::Value>(body).unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(id(&first), id(&again), "the same job both times");
+    service.stop();
+    service.wait().unwrap();
+}

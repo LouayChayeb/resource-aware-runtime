@@ -568,3 +568,20 @@ fn runners_racing_for_one_group_never_exceed_its_limit() {
     assert!(most <= LIMIT, "{most} jobs of the group ran at once");
     assert_eq!(most, LIMIT, "the limit was reached, so the test raced");
 }
+
+#[test]
+fn a_repeated_retry_with_the_same_key_creates_one_job() {
+    use runtime::RetryOutcome;
+    let Some(s) = schema() else { return };
+    let q = queue(&s, Duration::from_secs(30));
+    let old = q.enqueue("never ran", &sh("true")).unwrap();
+    q.cancel(old).unwrap();
+    let RetryOutcome::Queued(new) = q.retry_keyed(old, Some("retry-17")).unwrap() else {
+        panic!("first retry creates a job")
+    };
+    assert_eq!(
+        q.retry_keyed(old, Some("retry-17")).unwrap(),
+        RetryOutcome::Existing(new)
+    );
+    assert_eq!(q.queued().unwrap(), 1);
+}
