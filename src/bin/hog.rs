@@ -6,6 +6,7 @@
 //!   hog --threads 2      ...on 2 cores at once (with --spin-ms)
 //!   hog --sleep-ms 500   sleep, using no CPU
 //!   hog --exit 3         exit with code 3
+//!   hog --log F --tag T  append "start T <ns>" to F first and "end T <ns>" last
 //!
 //! Options can be combined and run in that order. Memory from --mem is held
 //! until the program ends, so `--mem 500 --sleep-ms 2000` holds 500 MiB for
@@ -20,6 +21,30 @@ fn main() {
         let i = args.iter().position(|a| a == flag)?;
         Some(args.get(i + 1)?.parse().expect("expected a number"))
     };
+    let text = |flag: &str| -> Option<&str> {
+        let i = args.iter().position(|a| a == flag)?;
+        args.get(i + 1).map(String::as_str)
+    };
+    // --log FILE --tag NAME: append "start NAME <ns>" now and "end NAME <ns>"
+    // when done (one process, so a kill also stops the logging).
+    let log = |what: &str| {
+        if let (Some(file), Some(tag)) = (text("--log"), text("--tag")) {
+            use std::io::Write;
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+                .expect("--log file");
+            // One write per line, so lines from many processes don't mix.
+            f.write_all(format!("{what} {tag} {ns}\n").as_bytes())
+                .unwrap();
+        }
+    };
+    log("start");
 
     // A zeroed allocation this big comes straight from mmap: address space
     // only, no RAM until written. Kept alive until the end of main.
@@ -57,6 +82,7 @@ fn main() {
         std::thread::sleep(Duration::from_millis(ms));
         println!("slept {ms} ms");
     }
+    log("end");
     if let Some(code) = value("--exit") {
         std::process::exit(code as i32);
     }

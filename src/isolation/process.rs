@@ -184,11 +184,24 @@ pub fn run_process_cancellable(
 
     let procs = job_cgroup.as_ref().map(JobCgroup::procs_path);
     let (memory, cpu) = (limits.memory, limits.cpu_seconds);
+    let parent = std::process::id() as libc::pid_t;
     // SAFETY: the closure runs in the child between fork and exec, where only
-    // async-signal-safe calls are allowed. It uses open/write/close and
-    // setrlimit, and does not allocate.
+    // async-signal-safe calls are allowed. It uses prctl, getppid, _exit,
+    // open/write/close and setrlimit, and does not allocate.
     unsafe {
         command.pre_exec(move || {
+            // If the runtime dies (kill -9, crash), the job dies with it.
+            // Otherwise it would run on as an orphan while another runner,
+            // once the lease expires, runs the job again: two copies, and a
+            // concurrency group over its limit (found by examples/chaos.rs).
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The parent may have died before the line above: then nobody
+            // will send the signal, so stop now.
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
             // Join the cgroup first, so everything after counts against it.
             if let Some(procs) = &procs {
                 cgroup::enter_from_child(procs)?;
