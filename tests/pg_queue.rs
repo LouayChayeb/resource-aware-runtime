@@ -610,3 +610,26 @@ fn a_schedule_is_due_once_per_time_on_the_database_clock() {
     assert!(q.due_schedules().unwrap().is_empty());
     assert!(q.delete_schedule(sched.id).unwrap());
 }
+
+#[test]
+fn claim_fitting_takes_only_accepted_jobs() {
+    let Some(s) = schema() else { return };
+    let q = queue(&s, Duration::from_secs(30));
+    for name in ["a", "b", "a", "c"] {
+        q.enqueue(name, &sh("true")).unwrap();
+    }
+    let mut waited_ok = true;
+    let mut accept_a = |c: &runtime::store::queue::Candidate| {
+        waited_ok &= c.waited < Duration::from_secs(60);
+        c.name == "a"
+    };
+    let claimed: Vec<String> = q
+        .claim_fitting(10, &mut accept_a)
+        .unwrap()
+        .into_iter()
+        .map(|j| j.name)
+        .collect();
+    assert_eq!(claimed, ["a", "a"]);
+    assert!(waited_ok, "waiting times are plausible");
+    assert_eq!(q.queued().unwrap(), 2);
+}

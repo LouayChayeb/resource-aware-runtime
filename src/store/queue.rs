@@ -36,6 +36,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::StoreResult;
+pub use crate::exec::admission::Candidate;
 use crate::exec::job::Priority;
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
@@ -112,6 +113,14 @@ pub trait JobQueue: Send + Sync {
     /// Up to `limit` queued jobs whose start time has come, oldest first, now
     /// owned by this runner.
     fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>>;
+    /// Like `claim`, but each candidate, in claim order, is offered to
+    /// `fits` first and only taken if it says yes (resource-aware
+    /// admission: see `exec::admission`). Atomic like `claim`.
+    fn claim_fitting(
+        &self,
+        limit: usize,
+        fits: &mut dyn FnMut(&Candidate) -> bool,
+    ) -> StoreResult<Vec<ClaimedJob>>;
     /// `false` if this runner no longer owns the job (it was taken over).
     fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<bool>;
     /// Puts back jobs whose runner is gone. Returns how many.
@@ -478,27 +487,61 @@ pub(crate) const SCHEDULE_COLUMNS: &str = "id, name, job, every_ms, anchor_ms, l
 /// job's group leaves the job for one that does.
 pub type GroupLimits = BTreeMap<String, u32>;
 
-/// Of `candidates` (id and group, in claim order), the ones that may start:
-/// every ungrouped one, and per group at most its `room` (its limit minus
-/// the jobs of it already running). The rest stay queued.
-pub(crate) fn admit(
-    candidates: &[(i64, Option<String>)],
+/// A queued job a claim may pick.
+pub(crate) struct Waiting {
+    pub id: i64,
+    pub group: Option<String>,
+    pub name: String,
+    pub queued_ms: i64,
+}
+
+/// Of `candidates` (in claim order), the ones that start, at most `limit`:
+/// each must belong to no group or to one with `room` left (its limit minus
+/// its running jobs), and, if `fits` is given, be accepted by it (resource-
+/// aware admission). A candidate refused by `fits` uses no group slot. The
+/// rest stay queued.
+pub(crate) fn pick(
+    candidates: &[Waiting],
     mut room: HashMap<String, i64>,
+    mut fits: Option<&mut dyn FnMut(&Candidate) -> bool>,
+    limit: usize,
+    now_ms: i64,
 ) -> Vec<i64> {
-    candidates
-        .iter()
-        .filter(|(_, group)| match group {
-            None => true,
-            Some(g) => match room.get_mut(g) {
-                Some(left) if *left > 0 => {
-                    *left -= 1;
-                    true
-                }
-                _ => false,
-            },
-        })
-        .map(|(id, _)| *id)
-        .collect()
+    let mut chosen = Vec::new();
+    for c in candidates {
+        if chosen.len() == limit {
+            break;
+        }
+        if let Some(g) = &c.group
+            && room.get(g).is_none_or(|left| *left <= 0)
+        {
+            continue;
+        }
+        if let Some(fits) = fits.as_mut() {
+            let waited = Duration::from_millis(now_ms.saturating_sub(c.queued_ms).max(0) as u64);
+            if !fits(&Candidate {
+                name: &c.name,
+                waited,
+            }) {
+                continue;
+            }
+        }
+        if let Some(left) = c.group.as_ref().and_then(|g| room.get_mut(g)) {
+            *left -= 1;
+        }
+        chosen.push(c.id);
+    }
+    chosen
+}
+
+/// How many candidates a claim reads. With admission, more than it may
+/// take: some won't fit, and jobs further back might.
+pub(crate) fn candidate_window(limit: usize, admission: bool) -> usize {
+    if admission {
+        (limit * 4).max(64)
+    } else {
+        limit
+    }
 }
 
 /// Room per group: its limit minus `running` (group, jobs running).
@@ -690,11 +733,12 @@ impl DurableQueue {
     /// waiting jobs can't fill every candidate slot and stop everything else;
     /// then each group gets at most its room from the batch. The counts are
     /// exact: the caller's transaction holds the write lock.
-    fn admit_grouped(
+    fn choose_ids(
         &self,
         tx: &rusqlite::Transaction,
         limit: i64,
         now: i64,
+        fits: Option<&mut dyn FnMut(&Candidate) -> bool>,
     ) -> StoreResult<Vec<i64>> {
         let running: Vec<(String, i64)> = {
             let mut stmt = tx.prepare(
@@ -710,9 +754,10 @@ impl DurableQueue {
             .filter(|(_, n)| **n > 0)
             .map(|(g, _)| g)
             .collect();
-        let candidates: Vec<(i64, Option<String>)> = {
+        let window = candidate_window(limit as usize, fits.is_some()) as i64;
+        let candidates: Vec<Waiting> = {
             let mut stmt = tx.prepare(
-                "SELECT id, grp FROM jobs
+                "SELECT id, grp, name, queued_ms FROM jobs
                   WHERE state = 'queued' AND (run_after IS NULL OR run_after <= ?2)
                     AND NOT EXISTS (SELECT 1 FROM job_deps d
                                     JOIN jobs p ON p.id = d.dep_id
@@ -720,12 +765,18 @@ impl DurableQueue {
                     AND (grp IS NULL OR grp IN (SELECT value FROM json_each(?3)))
                   ORDER BY queued_ms - priority * 30000, id LIMIT ?1",
             )?;
-            let rows = stmt.query_map(params![limit, now, serde_json::to_string(&open)?], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
+            let rows =
+                stmt.query_map(params![window, now, serde_json::to_string(&open)?], |r| {
+                    Ok(Waiting {
+                        id: r.get(0)?,
+                        group: r.get(1)?,
+                        name: r.get(2)?,
+                        queued_ms: r.get(3)?,
+                    })
+                })?;
             rows.collect::<Result<_, _>>()?
         };
-        Ok(admit(&candidates, room))
+        Ok(pick(&candidates, room, fits, limit as usize, now))
     }
 
     pub fn enqueue(&self, name: &str, spec: &ProcessSpec) -> StoreResult<i64> {
@@ -832,6 +883,15 @@ impl DurableQueue {
     /// Like `claim`, recording `runner_pid` as the claiming process. Lets
     /// tests act as a runner that has since died.
     pub fn claim_for(&self, limit: usize, runner_pid: i64) -> StoreResult<Vec<ClaimedJob>> {
+        self.claim_inner(limit, runner_pid, None)
+    }
+
+    fn claim_inner(
+        &self,
+        limit: usize,
+        runner_pid: i64,
+        fits: Option<&mut dyn FnMut(&Candidate) -> bool>,
+    ) -> StoreResult<Vec<ClaimedJob>> {
         let mut conn = self.conn.lock().unwrap();
         // IMMEDIATE: take the write lock before reading, so no other runner
         // can claim the same rows between our SELECT and UPDATE.
@@ -848,24 +908,25 @@ impl DurableQueue {
         // interleaved runs didn't confirm it.)
         let (limit, now) = (limit as i64, now_ms());
         let chosen: String;
-        let (ids, params): (&str, Vec<&dyn rusqlite::ToSql>) = if self.groups.is_empty() {
-            (
-                "SELECT id FROM jobs
+        let (ids, params): (&str, Vec<&dyn rusqlite::ToSql>) =
+            if self.groups.is_empty() && fits.is_none() {
+                (
+                    "SELECT id FROM jobs
                   WHERE state = 'queued' AND (run_after IS NULL OR run_after <= ?3)
                     AND grp IS NULL
                     AND NOT EXISTS (SELECT 1 FROM job_deps d
                                     JOIN jobs p ON p.id = d.dep_id
                                     WHERE d.job_id = jobs.id AND p.state <> 'done')
                   ORDER BY queued_ms - priority * 30000, id LIMIT ?2",
-                vec![&runner_pid, &limit, &now],
-            )
-        } else {
-            chosen = serde_json::to_string(&self.admit_grouped(&tx, limit, now)?)?;
-            (
-                "SELECT value FROM json_each(?2)",
-                vec![&runner_pid, &chosen],
-            )
-        };
+                    vec![&runner_pid, &limit, &now],
+                )
+            } else {
+                chosen = serde_json::to_string(&self.choose_ids(&tx, limit, now, fits)?)?;
+                (
+                    "SELECT value FROM json_each(?2)",
+                    vec![&runner_pid, &chosen],
+                )
+            };
         let claimed = {
             let mut stmt = tx.prepare(&format!(
                 "UPDATE jobs SET state = 'running', attempts = attempts + 1, runner_pid = ?1
@@ -1102,6 +1163,13 @@ impl JobQueue for DurableQueue {
     }
     fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>> {
         DurableQueue::claim(self, limit)
+    }
+    fn claim_fitting(
+        &self,
+        limit: usize,
+        fits: &mut dyn FnMut(&Candidate) -> bool,
+    ) -> StoreResult<Vec<ClaimedJob>> {
+        self.claim_inner(limit, std::process::id() as i64, Some(fits))
     }
     fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<bool> {
         DurableQueue::complete(self, id, error)

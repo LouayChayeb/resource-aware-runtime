@@ -34,9 +34,10 @@ use postgres::{Client, NoTls};
 
 use super::StoreResult;
 use super::queue::{
-    Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, GroupLimits, JobOutput, JobQueue,
-    LATEST_DUE, ListFilter, ProcessSpec, QueueEntry, RETRYABLE, RetryOutcome, SCHEDULE_COLUMNS,
-    Schedule, admit, dependency_failed_sql, group_deps, priority_from_i64, room,
+    Backoff, CancelOutcome, Candidate, ClaimedJob, EnqueueOptions, Enqueued, GroupLimits,
+    JobOutput, JobQueue, LATEST_DUE, ListFilter, ProcessSpec, QueueEntry, RETRYABLE, RetryOutcome,
+    SCHEDULE_COLUMNS, Schedule, Waiting, candidate_window, dependency_failed_sql, group_deps, pick,
+    priority_from_i64, room,
 };
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
@@ -219,6 +220,161 @@ impl PgQueue {
         &self.runner
     }
 
+    /// `claim` and `claim_fitting`. Without groups and admission: one
+    /// statement. Otherwise a transaction that reads candidates, locks
+    /// their groups, and marks only the ones `pick` chooses.
+    fn claim_inner(
+        &self,
+        limit: usize,
+        fits: Option<&mut dyn FnMut(&Candidate) -> bool>,
+    ) -> StoreResult<Vec<ClaimedJob>> {
+        let mut client = self.client()?;
+
+        // A job waiting for one that failed or was cancelled can never run:
+        // it is failed during the claim (see `dependency_failed_sql`).
+        //
+        // No groups on this runner (the common case): one statement, so one
+        // round trip, for both steps. The `WITH` part fails jobs whose
+        // dependency failed; PostgreSQL always runs a data-modifying `WITH`.
+        // Both parts see the same snapshot, so the claim can't pick a job the
+        // `WITH` fails, but it never would: such a job waits for a job that
+        // isn't `done`. Jobs of any group are left for a runner that knows
+        // it.
+        let rows = if self.groups.is_empty() && fits.is_none() {
+            client.query(
+                &format!(
+                    "WITH dependency_failed AS ({} RETURNING id)
+                     UPDATE queue_jobs
+                    SET state = 'running', attempts = attempts + 1, runner = $1,
+                        lease_until = now() + make_interval(secs => $2)
+                  WHERE id IN (SELECT id FROM queue_jobs
+                               WHERE state = 'queued' AND (run_after IS NULL OR run_after <= now())
+                                 AND grp IS NULL
+                                 AND NOT EXISTS (SELECT 1 FROM job_deps d
+                                                 JOIN queue_jobs p ON p.id = d.dep_id
+                                                 WHERE d.job_id = queue_jobs.id
+                                                   AND p.state <> 'done')
+                               ORDER BY queued_ms - priority * 30000, id LIMIT $3
+                               FOR UPDATE SKIP LOCKED)
+                  RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
+                            cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
+                    dependency_failed_sql("queue_jobs")
+                ),
+                &[&self.runner, &self.lease.as_secs_f64(), &(limit as i64)],
+            )?
+        } else {
+            // A job waiting for one that failed or was cancelled can never
+            // run: fail it now (see `dependency_failed_sql`).
+            client.batch_execute(&dependency_failed_sql("queue_jobs"))?;
+            let mut tx = client.transaction()?;
+            let count_running = |tx: &mut postgres::Transaction, groups: &[&String]| {
+                tx.query(
+                    "SELECT grp, COUNT(*) FROM queue_jobs
+                  WHERE state = 'running' AND grp = ANY($1) GROUP BY grp",
+                    &[&groups],
+                )
+                .map(|rows| {
+                    rows.iter()
+                        .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1)))
+                        .collect::<Vec<_>>()
+                })
+            };
+            // Groups with room, as far as this runner can tell without a lock:
+            // only their jobs (and ungrouped ones) are candidates, so a full
+            // group's waiting jobs can't take every candidate slot.
+            let known: Vec<&String> = self.groups.keys().collect();
+            let open: Vec<&String> = if known.is_empty() {
+                Vec::new()
+            } else {
+                let running = count_running(&mut tx, &known)?;
+                room(&self.groups, &running)
+                    .into_iter()
+                    .filter(|(_, n)| *n > 0)
+                    .filter_map(|(g, _)| self.groups.get_key_value(&g).map(|(k, _)| k))
+                    .collect()
+            };
+            let window = candidate_window(limit, fits.is_some()) as i64;
+            let candidates: Vec<Waiting> = tx
+                .query(
+                    "SELECT id, grp, name, queued_ms FROM queue_jobs
+                  WHERE state = 'queued' AND (run_after IS NULL OR run_after <= now())
+                    AND NOT EXISTS (SELECT 1 FROM job_deps d
+                                    JOIN queue_jobs p ON p.id = d.dep_id
+                                    WHERE d.job_id = queue_jobs.id AND p.state <> 'done')
+                    AND (grp IS NULL OR grp = ANY($2))
+                  ORDER BY queued_ms - priority * 30000, id LIMIT $1
+                  FOR UPDATE SKIP LOCKED",
+                    &[&window, &open],
+                )?
+                .iter()
+                .map(|r| Waiting {
+                    id: r.get(0),
+                    group: r.get(1),
+                    name: r.get(2),
+                    queued_ms: r.get(3),
+                })
+                .collect();
+            // Exact count for the groups in this batch: lock them (sorted, so
+            // two claims never wait for each other in a cycle), then count
+            // again. A runner that claimed meanwhile has committed by now.
+            let mut batch_groups: Vec<&String> =
+                candidates.iter().filter_map(|c| c.group.as_ref()).collect();
+            batch_groups.sort();
+            batch_groups.dedup();
+            for g in &batch_groups {
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                    &[&format!("{GROUP_LOCK_SPACE}{g}")],
+                )?;
+            }
+            let room_now = if batch_groups.is_empty() {
+                Default::default()
+            } else {
+                room(&self.groups, &count_running(&mut tx, &batch_groups)?)
+            };
+            let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
+            let admitted = pick(&candidates, room_now, fits, limit, now_ms);
+            let rows = tx.query(
+                "UPDATE queue_jobs
+                SET state = 'running', attempts = attempts + 1, runner = $1,
+                    lease_until = now() + make_interval(secs => $2)
+              WHERE id = ANY($3)
+              RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
+                        cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
+                &[&self.runner, &self.lease.as_secs_f64(), &admitted],
+            )?;
+            tx.commit()?;
+            rows
+        };
+        let u = |v: Option<i64>| v.map(|v| v as u64);
+        let mut jobs: Vec<ClaimedJob> = rows
+            .iter()
+            .map(|r| ClaimedJob {
+                id: r.get(0),
+                name: r.get(1),
+                spec: ProcessSpec {
+                    program: r.get(2),
+                    args: r.get(3),
+                    limits: ProcessLimits {
+                        memory: u(r.get(4)),
+                        cpu_seconds: u(r.get(5)),
+                        wall_timeout: r
+                            .get::<_, Option<i64>>(6)
+                            .map(|ms| Duration::from_millis(ms as u64)),
+                        cgroup: CgroupLimits {
+                            memory_max: u(r.get(7)),
+                            cpu_percent: r.get::<_, Option<i64>>(8).map(|v| v as u32),
+                            max_pids: u(r.get(9)),
+                        },
+                    },
+                },
+                attempt: r.get::<_, i32>(10) as u32,
+            })
+            .collect();
+        jobs.sort_by_key(|j| j.id);
+        Ok(jobs)
+    }
+
     /// The server process serving this queue's connection, for tests that
     /// cut it (`pg_terminate_backend`).
     #[doc(hidden)]
@@ -334,143 +490,15 @@ impl JobQueue for PgQueue {
     }
 
     fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>> {
-        let mut client = self.client()?;
-        // A job waiting for one that failed or was cancelled can never run:
-        // it is failed during the claim (see `dependency_failed_sql`).
-        //
-        // No groups on this runner (the common case): one statement, so one
-        // round trip, for both steps. The `WITH` part fails jobs whose
-        // dependency failed; PostgreSQL always runs a data-modifying `WITH`.
-        // Both parts see the same snapshot, so the claim can't pick a job the
-        // `WITH` fails, but it never would: such a job waits for a job that
-        // isn't `done`. Jobs of any group are left for a runner that knows
-        // it.
-        let rows = if self.groups.is_empty() {
-            client.query(
-                &format!(
-                    "WITH dependency_failed AS ({} RETURNING id)
-                     UPDATE queue_jobs
-                    SET state = 'running', attempts = attempts + 1, runner = $1,
-                        lease_until = now() + make_interval(secs => $2)
-                  WHERE id IN (SELECT id FROM queue_jobs
-                               WHERE state = 'queued' AND (run_after IS NULL OR run_after <= now())
-                                 AND grp IS NULL
-                                 AND NOT EXISTS (SELECT 1 FROM job_deps d
-                                                 JOIN queue_jobs p ON p.id = d.dep_id
-                                                 WHERE d.job_id = queue_jobs.id
-                                                   AND p.state <> 'done')
-                               ORDER BY queued_ms - priority * 30000, id LIMIT $3
-                               FOR UPDATE SKIP LOCKED)
-                  RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                            cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
-                    dependency_failed_sql("queue_jobs")
-                ),
-                &[&self.runner, &self.lease.as_secs_f64(), &(limit as i64)],
-            )?
-        } else {
-            // A job waiting for one that failed or was cancelled can never
-            // run: fail it now (see `dependency_failed_sql`).
-            client.batch_execute(&dependency_failed_sql("queue_jobs"))?;
-            let mut tx = client.transaction()?;
-            let count_running = |tx: &mut postgres::Transaction, groups: &[&String]| {
-                tx.query(
-                    "SELECT grp, COUNT(*) FROM queue_jobs
-                  WHERE state = 'running' AND grp = ANY($1) GROUP BY grp",
-                    &[&groups],
-                )
-                .map(|rows| {
-                    rows.iter()
-                        .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1)))
-                        .collect::<Vec<_>>()
-                })
-            };
-            // Groups with room, as far as this runner can tell without a lock:
-            // only their jobs (and ungrouped ones) are candidates, so a full
-            // group's waiting jobs can't take every candidate slot.
-            let known: Vec<&String> = self.groups.keys().collect();
-            let open: Vec<&String> = if known.is_empty() {
-                Vec::new()
-            } else {
-                let running = count_running(&mut tx, &known)?;
-                room(&self.groups, &running)
-                    .into_iter()
-                    .filter(|(_, n)| *n > 0)
-                    .filter_map(|(g, _)| self.groups.get_key_value(&g).map(|(k, _)| k))
-                    .collect()
-            };
-            let candidates: Vec<(i64, Option<String>)> = tx
-                .query(
-                    "SELECT id, grp FROM queue_jobs
-                  WHERE state = 'queued' AND (run_after IS NULL OR run_after <= now())
-                    AND NOT EXISTS (SELECT 1 FROM job_deps d
-                                    JOIN queue_jobs p ON p.id = d.dep_id
-                                    WHERE d.job_id = queue_jobs.id AND p.state <> 'done')
-                    AND (grp IS NULL OR grp = ANY($2))
-                  ORDER BY queued_ms - priority * 30000, id LIMIT $1
-                  FOR UPDATE SKIP LOCKED",
-                    &[&(limit as i64), &open],
-                )?
-                .iter()
-                .map(|r| (r.get(0), r.get(1)))
-                .collect();
-            // Exact count for the groups in this batch: lock them (sorted, so
-            // two claims never wait for each other in a cycle), then count
-            // again. A runner that claimed meanwhile has committed by now.
-            let mut batch_groups: Vec<&String> =
-                candidates.iter().filter_map(|(_, g)| g.as_ref()).collect();
-            batch_groups.sort();
-            batch_groups.dedup();
-            for g in &batch_groups {
-                tx.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                    &[&format!("{GROUP_LOCK_SPACE}{g}")],
-                )?;
-            }
-            let room_now = if batch_groups.is_empty() {
-                Default::default()
-            } else {
-                room(&self.groups, &count_running(&mut tx, &batch_groups)?)
-            };
-            let admitted = admit(&candidates, room_now);
-            let rows = tx.query(
-                "UPDATE queue_jobs
-                SET state = 'running', attempts = attempts + 1, runner = $1,
-                    lease_until = now() + make_interval(secs => $2)
-              WHERE id = ANY($3)
-              RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                        cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
-                &[&self.runner, &self.lease.as_secs_f64(), &admitted],
-            )?;
-            tx.commit()?;
-            rows
-        };
-        let u = |v: Option<i64>| v.map(|v| v as u64);
-        let mut jobs: Vec<ClaimedJob> = rows
-            .iter()
-            .map(|r| ClaimedJob {
-                id: r.get(0),
-                name: r.get(1),
-                spec: ProcessSpec {
-                    program: r.get(2),
-                    args: r.get(3),
-                    limits: ProcessLimits {
-                        memory: u(r.get(4)),
-                        cpu_seconds: u(r.get(5)),
-                        wall_timeout: r
-                            .get::<_, Option<i64>>(6)
-                            .map(|ms| Duration::from_millis(ms as u64)),
-                        cgroup: CgroupLimits {
-                            memory_max: u(r.get(7)),
-                            cpu_percent: r.get::<_, Option<i64>>(8).map(|v| v as u32),
-                            max_pids: u(r.get(9)),
-                        },
-                    },
-                },
-                attempt: r.get::<_, i32>(10) as u32,
-            })
-            .collect();
-        jobs.sort_by_key(|j| j.id);
-        Ok(jobs)
+        self.claim_inner(limit, None)
+    }
+
+    fn claim_fitting(
+        &self,
+        limit: usize,
+        fits: &mut dyn FnMut(&Candidate) -> bool,
+    ) -> StoreResult<Vec<ClaimedJob>> {
+        self.claim_inner(limit, Some(fits))
     }
 
     /// A retried job waits as described in `Backoff`, measured on the

@@ -812,6 +812,14 @@ impl JobQueue for Flaky {
         self.check()?;
         self.inner.claim(limit)
     }
+    fn claim_fitting(
+        &self,
+        limit: usize,
+        fits: &mut dyn FnMut(&runtime::store::queue::Candidate) -> bool,
+    ) -> runtime::store::StoreResult<Vec<runtime::store::queue::ClaimedJob>> {
+        self.check()?;
+        self.inner.claim_fitting(limit, fits)
+    }
     fn complete(&self, id: i64, error: Option<&str>) -> runtime::store::StoreResult<bool> {
         self.check()?;
         self.inner.complete(id, error)
@@ -1120,4 +1128,54 @@ fn a_schedule_is_due_once_per_time_and_skips_missed_ones() {
     assert!(q.delete_schedule(later.id).unwrap());
     assert!(!q.delete_schedule(later.id).unwrap());
     assert_eq!(q.schedules().unwrap()[0].last_due_ms, Some(anchor + 2_000));
+}
+
+#[test]
+fn claim_fitting_offers_jobs_in_order_and_takes_only_accepted_ones() {
+    let q = DurableQueue::open(temp_queue("fitting"), 3)
+        .unwrap()
+        .with_groups([("gpu".to_string(), 1)].into());
+    for name in ["a", "b", "a", "c", "a"] {
+        q.enqueue(name, &sh("true")).unwrap();
+    }
+    let mut offered = Vec::new();
+    let mut accept_a = |c: &runtime::store::queue::Candidate| {
+        offered.push(c.name.to_string());
+        c.name == "a"
+    };
+    let claimed: Vec<String> = q
+        .claim_fitting(2, &mut accept_a)
+        .unwrap()
+        .into_iter()
+        .map(|j| j.name)
+        .collect();
+    assert_eq!(claimed, ["a", "a"]);
+    assert_eq!(
+        offered,
+        ["a", "b", "a"],
+        "in order, and none after the limit"
+    );
+    assert_eq!(q.queued().unwrap(), 3);
+
+    // A job the check refuses uses no group slot: the next gpu job gets it.
+    let first_gpu = q
+        .enqueue_with("train big", &sh("true"), in_group("gpu"))
+        .unwrap()
+        .id;
+    let second_gpu = q
+        .enqueue_with("train small", &sh("true"), in_group("gpu"))
+        .unwrap()
+        .id;
+    let mut small_only = |c: &runtime::store::queue::Candidate| c.name == "train small";
+    let claimed: Vec<i64> = q
+        .claim_fitting(10, &mut small_only)
+        .unwrap()
+        .iter()
+        .map(|j| j.id)
+        .collect();
+    assert_eq!(claimed, [second_gpu]);
+    assert_eq!(
+        JobQueue::entry(&q, first_gpu).unwrap().unwrap().state,
+        "queued"
+    );
 }
