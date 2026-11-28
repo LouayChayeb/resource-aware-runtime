@@ -323,14 +323,20 @@ impl JobQueue for PgQueue {
     fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>> {
         let mut client = self.client()?;
         // A job waiting for one that failed or was cancelled can never run:
-        // fail it now (see `dependency_failed_sql`).
-        client.batch_execute(&dependency_failed_sql("queue_jobs"))?;
-        // No groups on this runner (the common case): one statement, as
-        // before groups existed; jobs of any group are left for a runner
-        // that knows it.
+        // it is failed during the claim (see `dependency_failed_sql`).
+        //
+        // No groups on this runner (the common case): one statement, so one
+        // round trip, for both steps. The `WITH` part fails jobs whose
+        // dependency failed; PostgreSQL always runs a data-modifying `WITH`.
+        // Both parts see the same snapshot, so the claim can't pick a job the
+        // `WITH` fails, but it never would: such a job waits for a job that
+        // isn't `done`. Jobs of any group are left for a runner that knows
+        // it.
         let rows = if self.groups.is_empty() {
             client.query(
-                "UPDATE queue_jobs
+                &format!(
+                    "WITH dependency_failed AS ({} RETURNING id)
+                     UPDATE queue_jobs
                     SET state = 'running', attempts = attempts + 1, runner = $1,
                         lease_until = now() + make_interval(secs => $2)
                   WHERE id IN (SELECT id FROM queue_jobs
@@ -344,9 +350,14 @@ impl JobQueue for PgQueue {
                                FOR UPDATE SKIP LOCKED)
                   RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
                             cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
+                    dependency_failed_sql("queue_jobs")
+                ),
                 &[&self.runner, &self.lease.as_secs_f64(), &(limit as i64)],
             )?
         } else {
+            // A job waiting for one that failed or was cancelled can never
+            // run: fail it now (see `dependency_failed_sql`).
+            client.batch_execute(&dependency_failed_sql("queue_jobs"))?;
             let mut tx = client.transaction()?;
             let count_running = |tx: &mut postgres::Transaction, groups: &[&String]| {
                 tx.query(
