@@ -11,7 +11,7 @@ Built on Linux (Ubuntu under WSL2). Concepts behind each part: [docs/LEARN.md](d
 
 | Promise | How |
 |---|---|
-| **Use the machine fully, without overloading it** | A fixed pool of workers; a bounded queue that pushes back or refuses when full; a memory budget jobs reserve from; swappable schedulers (FIFO, skip-ahead, priority with aging); a work-stealing pool for jobs that spawn jobs; in `raed`, priorities without starvation, concurrency groups for scarce resources (`--group gpu=1`) and a queue limit that answers 503. |
+| **Use the machine fully, without overloading it** | A fixed pool of workers; a bounded queue that pushes back or refuses when full; a memory budget jobs reserve from; swappable schedulers (FIFO, skip-ahead, priority with aging); a work-stealing pool for jobs that spawn jobs; in `raed`, resource-aware admission (a job starts only if its learned CPU and memory needs fit), priorities without starvation, concurrency groups for scarce resources (`--group gpu=1`) and a queue limit that answers 503. |
 | **One bad job never hurts the others** | Panics are caught per job; process jobs run under memory, CPU-time and wall-clock limits, optionally in their own cgroup, with service-wide defaults and ceilings; jobs can be cancelled; slow HTTP clients are cut off; the service needs a token to be exposed and only answers local requests without one. |
 | **An accepted job is never lost** | Jobs are written to SQLite or PostgreSQL before `raed` answers; a crashed runner's jobs are recovered; on PostgreSQL several `raed`s share one queue with leases and fencing; a database outage is waited out, results kept until they can be saved; retries back off exponentially with jitter; idempotency keys make resubmitting safe. |
 | **Always know what happened** | Per-job CPU time, memory, wait and run time, and what each job printed; every attempt in a history database; live Prometheus metrics (jobs, queue states, API requests) and a Grafana dashboard; a web page showing every job's state. |
@@ -45,6 +45,8 @@ Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (
 - **Groups are configured per `raed`.** Every `raed` sharing a PostgreSQL queue must get the same `--group` limits; a `raed` that doesn't know a group leaves its jobs alone.
 - **Idle `raed`s look for work every 320 ms at most.** A job submitted to the same `raed` wakes it at once; one submitted through another `raed` sharing the queue, or a delayed job coming due, can start up to 320 ms late. (PostgreSQL `LISTEN`/`NOTIFY` would remove that; not built.)
 - **Schedules are fixed intervals**, in UTC: no cron syntax, no time zones or daylight-saving rules.
+- **Admission predicts from the past.** A job that suddenly needs much more memory than any earlier run of its name can still be OOM-killed (then retried); the memory brake can't see it coming (without swap, pressure barely shows before the kill) and only stops new starts. Predictions live in memory: a restarted `raed` learns again. Jobs can't declare their needs yet.
+- **Without `--aware`, "4 workers" means 4 jobs**, whatever they need.
 - **A history write is retried once.** During a long outage of the history database, reports of jobs that finish are lost (the queue still records how each job ended).
 
 ## Layout
@@ -133,6 +135,31 @@ come back at once.
 
 **Priorities.** `"priority": "high"` (or `"low"`) moves a job ahead of normal jobs submitted up to
 30 s before it (60 s for low ones). Waiting long enough beats any priority, so nothing starves.
+
+**Resource-aware admission.** `raed --aware --workers 32` starts a job only if the CPU and memory
+its name used before fit in what is free, instead of running `--workers` jobs whatever they need
+(`--workers` becomes a ceiling). Needs are learned per job name from finished runs: CPU as the
+95th percentile of cores used (too low only slows jobs), memory as the largest peak seen (too low
+gets a job killed). A name never seen before runs alone until measured; a job that waited 10 s
+holds back smaller ones until it fits. The budget is the tightest limit of the cgroup `raed` runs
+in and its parents (or the whole machine), 90 % of the memory; `--cores` and `--memory-mb`
+override it. It also watches the cgroup's real memory use and memory pressure, and starts nothing
+while memory stalls (`--no-brake` turns that off).
+
+Measured with `./scripts/machine.sh` (a cgroup with 4 cores, 3 GiB, no swap; 66 mixed jobs: 2-core
+encodes, 1.2 GiB jobs, 1-core jobs, sleeps; 3 interleaved runs each):
+
+| | Wall time | CPU busy | OOM kills | Jobs lost |
+|---|---|---|---|---|
+| `--workers 4` | 29.8–30.4 s | 65–66 % | 0 (2 in one run of another workload) | 0 |
+| `--workers 8` | 20.1–23.6 s | 79–87 % | 8–14 | 2–4 |
+| `--workers 8` under systemd's default OOM policy | – | – | – | `raed` itself killed, 3 of 3 |
+| `--aware --workers 32` | 22.9–24.6 s | 82–88 % | 0 | 0 |
+
+About 20 % faster than the safe setting and as safe; 1–3 s slower than the unsafe one, which loses
+jobs. With jobs whose memory history predicts badly (`WORKLOAD=surprise`: one name holding a
+random 100–1,100 MiB), aware admission had 0–1 OOM kills per run and lost nothing (the killed job
+was retried); the memory brake made no difference there.
 
 **Schedules.** Recurring jobs, without cron on some other machine:
 
