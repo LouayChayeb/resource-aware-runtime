@@ -38,7 +38,7 @@ use crate::store::postgres::PgStore;
 pub use crate::store::queue::GroupLimits;
 use crate::store::queue::{
     Backoff, CancelOutcome, DurableQueue, EnqueueOptions, JobQueue, ListFilter, ProcessSpec,
-    QueueEntry, RetryOutcome,
+    QueueEntry, RetryOutcome, Schedule,
 };
 use crate::store::runner::{RunnerStats, Wake, serve_queue_with};
 use crate::store::sqlite::SqliteStore;
@@ -252,6 +252,7 @@ pub struct Service {
     stop: Arc<AtomicBool>,
     runner: Option<JoinHandle<StoreResult<RunnerStats>>>,
     janitor: Option<JoinHandle<()>>,
+    scheduler: Option<JoinHandle<()>>,
     /// Wakes the idle runner: a job was accepted, or it's time to stop.
     wake: Arc<Wake>,
 }
@@ -353,14 +354,22 @@ impl Service {
             None => None,
         };
 
+        let admission = Admission {
+            max_queued: config.max_queued,
+            job_limits: config.job_limits,
+            groups: config.groups.clone(),
+        };
+        let scheduler = {
+            let (queue, stop, wake) = (Arc::clone(&queue), Arc::clone(&stop), Arc::clone(&wake));
+            let admission = admission.clone();
+            thread::Builder::new()
+                .name("scheduler".into())
+                .spawn(move || scheduler(&*queue, &admission, &wake, &stop))?
+        };
+
         let http = {
             let (stop, wake) = (Arc::clone(&stop), Arc::clone(&wake));
             let token = config.token.clone();
-            let admission = Admission {
-                max_queued: config.max_queued,
-                job_limits: config.job_limits,
-                groups: config.groups.clone(),
-            };
             let http_metrics = HttpMetrics::default();
             HttpServer::start(&config.listen, move |req| {
                 let start = Instant::now();
@@ -390,6 +399,7 @@ impl Service {
             stop,
             runner: Some(runner),
             janitor,
+            scheduler: Some(scheduler),
             wake,
         })
     }
@@ -414,6 +424,9 @@ impl Service {
             .map_err(|_| "runner thread panicked")??;
         if let Some(janitor) = self.janitor.take() {
             janitor.join().map_err(|_| "janitor thread panicked")?;
+        }
+        if let Some(scheduler) = self.scheduler.take() {
+            scheduler.join().map_err(|_| "scheduler thread panicked")?;
         }
         self.http.take(); // stops the HTTP server
         Ok(stats)
@@ -452,7 +465,7 @@ fn check_exposure(listen: &str, token: Option<&str>) -> StoreResult<()> {
 fn check_access(req: &Request, token: Option<&str>) -> Option<Response> {
     match token {
         Some(token) => {
-            if !req.path.starts_with("/jobs") {
+            if !req.path.starts_with("/jobs") && !req.path.starts_with("/schedules") {
                 return None;
             }
             let sent = req
@@ -541,6 +554,14 @@ fn route(
             admission.max_queued,
         )
         .inspect(|r| wake_on_new_job(r, wake)),
+        ("POST", "/schedules") => add_schedule(req, queue, admission),
+        ("GET", "/schedules") => list_schedules(queue),
+        ("DELETE", _) if path.starts_with("/schedules/") => {
+            match path["/schedules/".len()..].parse::<i64>() {
+                Err(_) => Ok(Response::text(400, "schedule id must be a number\n")),
+                Ok(id) => delete_schedule(id, queue),
+            }
+        }
         ("GET", "/jobs") => list_jobs(query, queue),
         ("GET", "/jobs/counts") => queue.counts().map(|counts| {
             Response::json(200, &counts.into_iter().collect::<BTreeMap<String, u64>>())
@@ -622,7 +643,7 @@ fn route_of(path: &str) -> &'static str {
             "/metrics" => "/metrics",
             "/health" => "/health",
             "/jobs" => "/jobs",
-            _ => "other",
+            _ => schedule_route(path),
         };
     };
     match rest.split_once('/') {
@@ -631,6 +652,15 @@ fn route_of(path: &str) -> &'static str {
         Some((_, "output")) => "/jobs/{id}/output",
         Some((_, "retry")) => "/jobs/{id}/retry",
         Some(_) => "other",
+    }
+}
+
+/// The route of a path under `/schedules`, or `other`.
+fn schedule_route(path: &str) -> &'static str {
+    match path.strip_prefix("/schedules") {
+        Some("") => "/schedules",
+        Some(rest) if rest.starts_with('/') && !rest[1..].contains('/') => "/schedules/{id}",
+        _ => "other",
     }
 }
 
@@ -727,6 +757,120 @@ const QUEUE_FULL_RETRY_SECS: u32 = 5;
 /// Longest `Idempotency-Key` accepted.
 const MAX_KEY_LEN: usize = 200;
 
+/// A job description that passed every check, ready for the queue.
+struct Prepared {
+    name: String,
+    spec: ProcessSpec,
+    priority: Priority,
+    group: Option<String>,
+    delay: Option<Duration>,
+    after: Vec<i64>,
+}
+
+impl Prepared {
+    fn options<'a>(&'a self, key: Option<&'a str>) -> EnqueueOptions<'a> {
+        EnqueueOptions {
+            key,
+            delay: self.delay,
+            after: &self.after,
+            priority: self.priority,
+            group: self.group.as_deref(),
+        }
+    }
+}
+
+/// The checks every job goes through, whether it comes from `POST /jobs`
+/// or from a schedule: names, delay, priority, group, dependencies, and the
+/// service-wide limits (applied when the job is queued, so a schedule always
+/// follows the limits in force). `Err` is the 400 to answer.
+fn prepare(
+    job: SubmitJob,
+    queue: &dyn JobQueue,
+    admission: &Admission,
+) -> StoreResult<Result<Prepared, Response>> {
+    if job.name.is_empty() || job.program.is_empty() {
+        return Ok(Err(Response::text(
+            400,
+            "name and program must not be empty\n",
+        )));
+    }
+    if job.delay_ms.is_some_and(|d| d > MAX_DELAY_MS) {
+        return Ok(Err(Response::text(
+            400,
+            format!("delay_ms must be at most {MAX_DELAY_MS} (30 days)\n"),
+        )));
+    }
+    let priority = match job.priority.as_deref() {
+        None | Some("normal") => Priority::Normal,
+        Some("low") => Priority::Low,
+        Some("high") => Priority::High,
+        Some(other) => {
+            return Ok(Err(Response::text(
+                400,
+                format!("priority must be low, normal or high, not {other:?}\n"),
+            )));
+        }
+    };
+    // Only groups the operator defined: a job can't invent an unlimited
+    // one, and a typo isn't silently a new group.
+    if let Some(group) = &job.group
+        && !admission.groups.contains_key(group)
+    {
+        let known: Vec<&str> = admission.groups.keys().map(String::as_str).collect();
+        return Ok(Err(Response::text(
+            400,
+            format!(
+                "unknown group {group:?}; this raed has: {}\n",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ),
+        )));
+    }
+    if job.after.len() > MAX_DEPENDENCIES {
+        return Ok(Err(Response::text(
+            400,
+            format!("a job may wait for at most {MAX_DEPENDENCIES} jobs\n"),
+        )));
+    }
+    let mut after = job.after.clone();
+    after.sort_unstable();
+    after.dedup();
+    if after.len() != job.after.len() {
+        return Ok(Err(Response::text(
+            400,
+            "a job is listed twice in \"after\"\n",
+        )));
+    }
+    // Only existing jobs: a new job can then never be part of a cycle.
+    for &dep in &after {
+        if queue.entry(dep)?.is_none() {
+            return Ok(Err(Response::text(
+                400,
+                format!("job {dep} in \"after\" doesn't exist\n"),
+            )));
+        }
+    }
+    let mut limits: ProcessLimits = job.limits.into();
+    if let Err(too_much) = admission.job_limits.apply(&mut limits) {
+        return Ok(Err(Response::text(400, too_much)));
+    }
+    Ok(Ok(Prepared {
+        name: job.name,
+        spec: ProcessSpec {
+            program: job.program,
+            args: job.args,
+            limits,
+        },
+        priority,
+        group: job.group,
+        delay: job.delay_ms.map(Duration::from_millis),
+        after,
+    }))
+}
+
 /// `POST /jobs`. With an `Idempotency-Key` header, sending the same request
 /// again (say, after a timeout, not knowing whether the first one arrived)
 /// creates nothing new: 201 the first time, then 200 with the same id.
@@ -745,86 +889,15 @@ fn submit(req: &Request, queue: &dyn JobQueue, admission: &Admission) -> StoreRe
         Ok(job) => job,
         Err(e) => return Ok(Response::text(400, format!("invalid job: {e}\n"))),
     };
-    if job.name.is_empty() || job.program.is_empty() {
-        return Ok(Response::text(400, "name and program must not be empty\n"));
-    }
-    if job.delay_ms.is_some_and(|d| d > MAX_DELAY_MS) {
-        return Ok(Response::text(
-            400,
-            format!("delay_ms must be at most {MAX_DELAY_MS} (30 days)\n"),
-        ));
-    }
-    let priority = match job.priority.as_deref() {
-        None | Some("normal") => Priority::Normal,
-        Some("low") => Priority::Low,
-        Some("high") => Priority::High,
-        Some(other) => {
-            return Ok(Response::text(
-                400,
-                format!("priority must be low, normal or high, not {other:?}\n"),
-            ));
-        }
+    let job = match prepare(job, queue, admission)? {
+        Ok(job) => job,
+        Err(bad) => return Ok(bad),
     };
-    // Only groups the operator defined: a job can't invent an unlimited
-    // one, and a typo isn't silently a new group.
-    if let Some(group) = &job.group
-        && !admission.groups.contains_key(group)
-    {
-        let known: Vec<&str> = admission.groups.keys().map(String::as_str).collect();
-        return Ok(Response::text(
-            400,
-            format!(
-                "unknown group {group:?}; this raed has: {}\n",
-                if known.is_empty() {
-                    "none".to_string()
-                } else {
-                    known.join(", ")
-                }
-            ),
-        ));
-    }
-    if job.after.len() > MAX_DEPENDENCIES {
-        return Ok(Response::text(
-            400,
-            format!("a job may wait for at most {MAX_DEPENDENCIES} jobs\n"),
-        ));
-    }
-    let mut after = job.after.clone();
-    after.sort_unstable();
-    after.dedup();
-    if after.len() != job.after.len() {
-        return Ok(Response::text(400, "a job is listed twice in \"after\"\n"));
-    }
-    // Only existing jobs: a new job can then never be part of a cycle.
-    for &dep in &after {
-        if queue.entry(dep)?.is_none() {
-            return Ok(Response::text(
-                400,
-                format!("job {dep} in \"after\" doesn't exist\n"),
-            ));
-        }
-    }
-    let mut limits: ProcessLimits = job.limits.into();
-    if let Err(too_much) = admission.job_limits.apply(&mut limits) {
-        return Ok(Response::text(400, too_much));
-    }
     // Checked last, so a broken request gets its 400 even when full.
     if let Some(full) = queue_full(queue, admission.max_queued)? {
         return Ok(full);
     }
-    let spec = ProcessSpec {
-        program: job.program,
-        args: job.args,
-        limits,
-    };
-    let options = EnqueueOptions {
-        key,
-        delay: job.delay_ms.map(Duration::from_millis),
-        after: &after,
-        priority,
-        group: job.group.as_deref(),
-    };
-    let done = queue.enqueue_with(&job.name, &spec, options)?;
+    let done = queue.enqueue_with(&job.name, &job.spec, job.options(key))?;
     #[derive(Serialize)]
     struct Created {
         id: i64,
@@ -913,6 +986,176 @@ fn cancel(id: i64, queue: &dyn JobQueue) -> StoreResult<Response> {
     })
 }
 
+/// How often the scheduler looks for due runs.
+const SCHEDULE_TICK: Duration = Duration::from_secs(1);
+/// Longest interval a schedule may have: a year.
+const MAX_EVERY_SECS: u64 = 366 * 24 * 3600;
+
+/// Body of `POST /schedules`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewSchedule {
+    /// Run every this many seconds.
+    pub every_secs: u64,
+    /// First run (Unix milliseconds); default: now.
+    #[serde(default)]
+    pub start_ms: Option<i64>,
+    /// The job, as for `POST /jobs` (without `delay_ms` and `after`).
+    pub job: serde_json::Value,
+}
+
+/// A schedule as the API shows it.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct ScheduleView {
+    pub id: i64,
+    pub name: String,
+    pub every_secs: u64,
+    pub start_ms: i64,
+    /// Due time of the last run queued; `None` before the first.
+    pub last_run_ms: Option<i64>,
+    pub job: serde_json::Value,
+}
+
+impl From<Schedule> for ScheduleView {
+    fn from(s: Schedule) -> Self {
+        ScheduleView {
+            id: s.id,
+            name: s.name,
+            every_secs: (s.every_ms / 1000) as u64,
+            start_ms: s.anchor_ms,
+            last_run_ms: s.last_due_ms,
+            job: serde_json::from_str(&s.job).unwrap_or(serde_json::Value::Null),
+        }
+    }
+}
+
+/// `POST /schedules`: 201 and the schedule. The job is checked like
+/// `POST /jobs` now, and again each time a run is queued.
+fn add_schedule(
+    req: &Request,
+    queue: &dyn JobQueue,
+    admission: &Admission,
+) -> StoreResult<Response> {
+    let new: NewSchedule = match serde_json::from_slice(&req.body) {
+        Ok(new) => new,
+        Err(e) => return Ok(Response::text(400, format!("invalid schedule: {e}\n"))),
+    };
+    if !(1..=MAX_EVERY_SECS).contains(&new.every_secs) {
+        return Ok(Response::text(
+            400,
+            format!("every_secs must be 1 to {MAX_EVERY_SECS} (a year)\n"),
+        ));
+    }
+    let job: SubmitJob = match serde_json::from_value(new.job.clone()) {
+        Ok(job) => job,
+        Err(e) => return Ok(Response::text(400, format!("invalid job: {e}\n"))),
+    };
+    if job.delay_ms.is_some() || !job.after.is_empty() {
+        return Ok(Response::text(
+            400,
+            "a scheduled job can't have delay_ms or after\n",
+        ));
+    }
+    let job = match prepare(job, queue, admission)? {
+        Ok(job) => job,
+        Err(bad) => return Ok(bad),
+    };
+    let schedule = queue.add_schedule(
+        &job.name,
+        &new.job.to_string(),
+        Duration::from_secs(new.every_secs),
+        new.start_ms,
+    )?;
+    Ok(Response::json(201, &ScheduleView::from(schedule)))
+}
+
+/// `GET /schedules`: every schedule, oldest first.
+fn list_schedules(queue: &dyn JobQueue) -> StoreResult<Response> {
+    let all: Vec<ScheduleView> = queue
+        .schedules()?
+        .into_iter()
+        .map(ScheduleView::from)
+        .collect();
+    Ok(Response::json(200, &all))
+}
+
+/// `DELETE /schedules/{id}`: 200, or 404. Jobs it already queued stay.
+fn delete_schedule(id: i64, queue: &dyn JobQueue) -> StoreResult<Response> {
+    Ok(if queue.delete_schedule(id)? {
+        Response::text(200, format!("schedule {id} deleted\n"))
+    } else {
+        Response::not_found()
+    })
+}
+
+/// Queues the due runs of every schedule, about once a second, until
+/// `stop`. Several `raed`s may do this on one queue at once: each run is
+/// queued with the idempotency key `schedule:{id}:{due}`, so the database
+/// keeps one, and `advance_schedule` lets only one of them record it. No
+/// leader is needed. A run is queued before it is recorded: a crash in
+/// between queues it again next time, which the key turns into nothing.
+fn scheduler(queue: &dyn JobQueue, admission: &Admission, wake: &Wake, stop: &AtomicBool) {
+    let mut last = Instant::now() - SCHEDULE_TICK;
+    while !stop.load(Ordering::SeqCst) {
+        if last.elapsed() >= SCHEDULE_TICK {
+            if let Err(e) = queue_due_runs(queue, admission, wake) {
+                eprintln!("raed: could not run schedules: {e}");
+            }
+            last = Instant::now();
+        }
+        // Short naps, so a stop isn't held up.
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// One look at the schedules. Returns how many runs were queued.
+fn queue_due_runs(queue: &dyn JobQueue, admission: &Admission, wake: &Wake) -> StoreResult<usize> {
+    let mut queued = 0;
+    for (schedule, due) in queue.due_schedules()? {
+        if queue_run(queue, admission, &schedule, due)? {
+            queued += 1;
+            wake.notify();
+        }
+    }
+    Ok(queued)
+}
+
+/// Queues the run of `schedule` due at `due` and records it. True if a job
+/// was created (false: another runner had queued it, the queue is full, or
+/// the job no longer passes the checks).
+fn queue_run(
+    queue: &dyn JobQueue,
+    admission: &Admission,
+    schedule: &Schedule,
+    due: i64,
+) -> StoreResult<bool> {
+    let checked = serde_json::from_str::<SubmitJob>(&schedule.job)
+        .map_err(|e| e.to_string())
+        .and_then(|job| match prepare(job, queue, admission) {
+            Ok(Ok(job)) => Ok(job),
+            Ok(Err(bad)) => Err(bad.body.trim().to_string()),
+            Err(e) => Err(e.to_string()),
+        });
+    let created = match checked {
+        // The queue is full: try again next time, still due.
+        Ok(_) if queue_full(queue, admission.max_queued)?.is_some() => return Ok(false),
+        Ok(job) => {
+            let key = format!("schedule:{}:{due}", schedule.id);
+            queue
+                .enqueue_with(&job.name, &job.spec, job.options(Some(&key)))?
+                .created
+        }
+        // The job no longer passes the checks (say, its group was removed):
+        // skip this run, said once per run, not every second.
+        Err(why) => {
+            eprintln!("raed: schedule {} skipped a run: {why}", schedule.id);
+            false
+        }
+    };
+    queue.advance_schedule(schedule.id, due)?;
+    Ok(created)
+}
+
 /// Makes SIGINT (Ctrl+C) and SIGTERM set the returned flag instead of
 /// killing the process, so the program can shut down gracefully.
 pub fn stop_on_signals() -> &'static AtomicBool {
@@ -927,4 +1170,47 @@ pub fn stop_on_signals() -> &'static AtomicBool {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
     &STOP
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The race the idempotency key exists for: two raeds both read "run
+    /// due at T" before either has recorded it, then both queue it.
+    #[test]
+    fn two_runners_that_both_see_a_due_run_queue_it_once() {
+        let path = std::env::temp_dir().join(format!("rae-sched-race-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (a, b) = (
+            DurableQueue::open(&path, 1).unwrap(),
+            DurableQueue::open(&path, 1).unwrap(),
+        );
+        let admission = Admission {
+            max_queued: None,
+            job_limits: JobLimits::default(),
+            groups: GroupLimits::new(),
+        };
+        let past = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            - 500;
+        a.add_schedule(
+            "tick",
+            r#"{"name":"tick","program":"true"}"#,
+            Duration::from_secs(3600),
+            Some(past),
+        )
+        .unwrap();
+        let (seen_a, seen_b) = (a.due_schedules().unwrap(), b.due_schedules().unwrap());
+        assert_eq!((seen_a.len(), seen_b.len()), (1, 1), "both see the run");
+        let created = [
+            queue_run(&a, &admission, &seen_a[0].0, seen_a[0].1).unwrap(),
+            queue_run(&b, &admission, &seen_b[0].0, seen_b[0].1).unwrap(),
+        ];
+        assert_eq!(created, [true, false]);
+        assert_eq!(a.queued().unwrap(), 1, "one job, not two");
+        let _ = std::fs::remove_file(&path);
+    }
 }

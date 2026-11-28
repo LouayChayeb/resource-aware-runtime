@@ -1128,3 +1128,149 @@ fn an_idle_raed_starts_a_new_job_at_once() {
     service.stop();
     service.wait().unwrap();
 }
+
+#[test]
+fn a_schedule_queues_one_job_per_interval_until_deleted() {
+    use runtime::service::ScheduleView;
+    let service = Service::start(config("schedules")).unwrap();
+    let addr = service.addr();
+    for (bad, why) in [
+        (
+            r#"{"every_secs":0,"job":{"name":"x","program":"true"}}"#,
+            "every_secs",
+        ),
+        (
+            r#"{"every_secs":1,"job":{"name":"x","program":"true","after":[1]}}"#,
+            "delay_ms or after",
+        ),
+        (
+            r#"{"every_secs":1,"job":{"name":"x","program":"true","group":"gpu"}}"#,
+            "unknown group",
+        ),
+        (
+            r#"{"every_secs":1,"job":{"name":"","program":"true"}}"#,
+            "must not be empty",
+        ),
+    ] {
+        let (status, body) = post(addr, "/schedules", bad).unwrap();
+        assert_eq!(status, "HTTP/1.1 400 Bad Request", "{bad}");
+        assert!(body.contains(why), "{body}");
+    }
+
+    let start = Instant::now();
+    let (status, body) = post(
+        addr,
+        "/schedules",
+        r#"{"every_secs":1,"job":{"name":"tick","program":"true"}}"#,
+    )
+    .unwrap();
+    assert_eq!(status, "HTTP/1.1 201 Created", "{body}");
+    let created: ScheduleView = serde_json::from_str(&body).unwrap();
+    assert_eq!((created.name.as_str(), created.every_secs), ("tick", 1));
+
+    thread::sleep(Duration::from_millis(2_600));
+    let (_, list) = get(addr, "/schedules").unwrap();
+    let list: Vec<ScheduleView> = serde_json::from_str(&list).unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].last_run_ms.is_some());
+    let (status, _) =
+        runtime::measure::http::request(addr, "DELETE", &format!("/schedules/{}", created.id), "")
+            .unwrap();
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let elapsed = start.elapsed().as_secs_f64();
+
+    // Due at 0, 1, 2 s: one job each, never two for the same second.
+    let ticks = jobs(&service)
+        .into_iter()
+        .filter(|j| j.name == "tick")
+        .count();
+    assert!(
+        (2..=elapsed.floor() as usize + 1).contains(&ticks),
+        "{ticks} jobs in {elapsed:.1} s"
+    );
+    thread::sleep(Duration::from_millis(1_500));
+    let after_delete = jobs(&service)
+        .into_iter()
+        .filter(|j| j.name == "tick")
+        .count();
+    assert_eq!(
+        after_delete, ticks,
+        "a deleted schedule queues nothing more"
+    );
+    assert_eq!(
+        runtime::measure::http::request(addr, "DELETE", &format!("/schedules/{}", created.id), "")
+            .unwrap()
+            .0,
+        "HTTP/1.1 404 Not Found"
+    );
+    service.stop();
+    service.wait().unwrap();
+}
+
+#[test]
+fn the_token_protects_schedules_too() {
+    let cfg = ServiceConfig {
+        token: Some("secret-123".into()),
+        ..config("schedules-token")
+    };
+    let service = Service::start(cfg).unwrap();
+    let addr = service.addr();
+    let body = r#"{"every_secs":60,"job":{"name":"x","program":"true"}}"#;
+    assert_eq!(
+        post(addr, "/schedules", body).unwrap().0,
+        "HTTP/1.1 401 Unauthorized"
+    );
+    assert_eq!(
+        get(addr, "/schedules").unwrap().0,
+        "HTTP/1.1 401 Unauthorized"
+    );
+    service.stop();
+    service.wait().unwrap();
+}
+
+#[test]
+fn two_raeds_on_one_queue_queue_each_scheduled_run_once() {
+    let url = database_url();
+    let schema = format!("sched_{}", std::process::id());
+    let pg = || ServiceConfig {
+        listen: "127.0.0.1:0".into(),
+        backend: Backend::Postgres {
+            url: url.clone(),
+            schema: schema.clone(),
+            lease: Duration::from_secs(30),
+        },
+        ..config("schedules-pg")
+    };
+    let a = match Service::start(pg()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL ({e}); start it with ./scripts/postgres.sh up");
+            return;
+        }
+    };
+    let b = Service::start(pg()).unwrap();
+    let start = Instant::now();
+    let (status, _) = post(
+        a.addr(),
+        "/schedules",
+        r#"{"every_secs":1,"job":{"name":"tick","program":"true"}}"#,
+    )
+    .unwrap();
+    assert_eq!(status, "HTTP/1.1 201 Created");
+    thread::sleep(Duration::from_millis(3_500));
+    a.stop();
+    b.stop();
+    let elapsed = start.elapsed().as_secs_f64();
+    let ticks = jobs(&a).into_iter().filter(|j| j.name == "tick").count();
+    a.wait().unwrap();
+    b.wait().unwrap();
+    if let Ok(mut c) = postgres::Client::connect(&url, postgres::NoTls) {
+        let _ = c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"));
+    }
+    // Both raeds look every second; without the key each run would be
+    // queued twice (about 8 jobs).
+    assert!(
+        (3..=elapsed.floor() as usize + 1).contains(&ticks),
+        "{ticks} jobs in {elapsed:.1} s"
+    );
+}
