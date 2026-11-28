@@ -124,6 +124,14 @@ come back at once.
 **Priorities.** `"priority": "high"` (or `"low"`) moves a job ahead of normal jobs submitted up to
 30 s before it (60 s for low ones). Waiting long enough beats any priority, so nothing starves.
 
+**Concurrency groups.** Some resources can't be shared by many jobs at once: one GPU, an API with
+a rate limit, a database that dislikes parallel dumps. Start `raed --group gpu=1 --group backup=2`
+and submit jobs with `"group": "gpu"`: at most one of them runs at a time, whatever the free
+workers, while other jobs go ahead of them. Only groups given to `raed` are accepted (400
+otherwise). On PostgreSQL it holds across every `raed` sharing the queue (they must use the same
+limits): measured with 6 runners racing for a group of 2, never more than 2; with the lock that
+makes it exact removed, 10 to 12 ran at once.
+
 **Limits for everyone.** A job that sets no timeout gets 1 hour (`--default-timeout-secs`), none
 may ask for more than 24 hours (`--max-timeout-secs`), and with `--max-memory-mb M` none may ask
 for more than M MiB and jobs that ask for nothing get M. Asking for too much is a 400, so one job

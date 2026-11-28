@@ -514,3 +514,57 @@ fn a_queue_reconnects_after_its_connection_is_cut() {
     let claimed: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
     assert_eq!(claimed, [first, second], "same schema, same jobs");
 }
+
+#[test]
+fn runners_racing_for_one_group_never_exceed_its_limit() {
+    use std::sync::atomic::AtomicUsize;
+    let Some(s) = schema() else { return };
+    const LIMIT: usize = 2;
+    let limits: runtime::GroupLimits = [("db".to_string(), LIMIT as u32)].into();
+    let setup = queue(&s, Duration::from_secs(30));
+    let options = runtime::EnqueueOptions {
+        group: Some("db"),
+        ..Default::default()
+    };
+    for i in 0..40 {
+        setup
+            .enqueue_with(&format!("dump {i}"), &sh("true"), options)
+            .unwrap();
+    }
+    // 6 runners claim as fast as they can; each holds its job a moment, so
+    // claims overlap. `running` counts jobs claimed and not yet completed.
+    let running = AtomicUsize::new(0);
+    let most = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..6 {
+            let q = queue(&s, Duration::from_secs(30)).with_groups(limits.clone());
+            let (running, most, done) = (&running, &most, &done);
+            scope.spawn(move || {
+                while done.load(Ordering::SeqCst) < 40 {
+                    let jobs = q.claim(3).unwrap();
+                    if jobs.is_empty() {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    let now = running.fetch_add(jobs.len(), Ordering::SeqCst) + jobs.len();
+                    most.fetch_max(now, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(5));
+                    for job in &jobs {
+                        // Count it as finished just before the queue does:
+                        // counting after would let another runner's claim
+                        // (allowed, the queue already freed the slot) show up
+                        // here as one too many.
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        q.complete(job.id, None).unwrap();
+                        done.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(done.load(Ordering::SeqCst), 40);
+    let most = most.load(Ordering::SeqCst);
+    assert!(most <= LIMIT, "{most} jobs of the group ran at once");
+    assert_eq!(most, LIMIT, "the limit was reached, so the test raced");
+}

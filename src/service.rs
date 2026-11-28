@@ -35,6 +35,7 @@ use crate::measure::http::{HttpServer, Request, Response, metrics_route};
 use crate::measure::metrics::HttpMetrics;
 use crate::store::pg_queue::PgQueue;
 use crate::store::postgres::PgStore;
+pub use crate::store::queue::GroupLimits;
 use crate::store::queue::{
     Backoff, CancelOutcome, DurableQueue, EnqueueOptions, JobQueue, ListFilter, ProcessSpec,
     QueueEntry, RetryOutcome,
@@ -81,6 +82,9 @@ pub struct ServiceConfig {
     pub max_queued: Option<u64>,
     /// Limits every job gets, whatever it asks for.
     pub job_limits: JobLimits,
+    /// Concurrency groups a job may name, and how many of each may run at
+    /// once (`gpu` → 1). Every `raed` sharing a queue should use the same.
+    pub groups: GroupLimits,
     /// With a token, every `/jobs` request must send `Authorization: Bearer
     /// <token>`. Without one, raed only answers requests addressed to this
     /// machine (`Host: localhost`, `127.0.0.1` or `[::1]`) and refuses to
@@ -138,10 +142,11 @@ impl JobLimits {
 }
 
 /// What `POST /jobs` admits.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Admission {
     max_queued: Option<u64>,
     job_limits: JobLimits,
+    groups: GroupLimits,
 }
 
 /// The web page served at `GET /`: one file, no build step, compiled into
@@ -168,6 +173,9 @@ pub struct SubmitJob {
     /// earlier turn (see `PRIORITY_STEP_MS`).
     #[serde(default)]
     pub priority: Option<String>,
+    /// A concurrency group this `raed` was started with (`--group`).
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 /// Longest delay accepted: 30 days.
@@ -219,6 +227,8 @@ pub struct JobView {
     /// "low", "normal" or "high".
     #[serde(default)]
     pub priority: String,
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 impl From<QueueEntry> for JobView {
@@ -232,6 +242,7 @@ impl From<QueueEntry> for JobView {
             run_after_ms: e.run_after_ms,
             after: e.after,
             priority: priority_name(e.priority).to_string(),
+            group: e.group,
         }
     }
 }
@@ -271,14 +282,16 @@ impl Service {
             } => (
                 Arc::new(
                     DurableQueue::open(queue_path, config.max_attempts)?
-                        .with_backoff(Backoff::exponential(config.retry_backoff)),
+                        .with_backoff(Backoff::exponential(config.retry_backoff))
+                        .with_groups(config.groups.clone()),
                 ),
                 Box::new(SqliteStore::open(history_path)?),
             ),
             Backend::Postgres { url, schema, lease } => (
                 Arc::new(
                     PgQueue::connect(url, schema, *lease, config.max_attempts)?
-                        .with_backoff(Backoff::exponential(config.retry_backoff)),
+                        .with_backoff(Backoff::exponential(config.retry_backoff))
+                        .with_groups(config.groups.clone()),
                 ),
                 Box::new(PgStore::connect(url, schema)?),
             ),
@@ -342,12 +355,13 @@ impl Service {
             let admission = Admission {
                 max_queued: config.max_queued,
                 job_limits: config.job_limits,
+                groups: config.groups.clone(),
             };
             let http_metrics = HttpMetrics::default();
             HttpServer::start(&config.listen, move |req| {
                 let start = Instant::now();
                 let response = check_access(req, token.as_deref()).unwrap_or_else(|| {
-                    route(req, &*queue, &metrics, &stop, admission, &http_metrics)
+                    route(req, &*queue, &metrics, &stop, &admission, &http_metrics)
                 });
                 http_metrics.observe(
                     &req.method,
@@ -474,7 +488,7 @@ fn route(
     queue: &dyn JobQueue,
     metrics: &MetricsHandle,
     stop: &AtomicBool,
-    admission: Admission,
+    admission: &Admission,
     http: &HttpMetrics,
 ) -> Response {
     let stopping = stop.load(Ordering::SeqCst);
@@ -685,7 +699,7 @@ const MAX_KEY_LEN: usize = 200;
 /// job's wait) growing without end. A job with a key that was accepted
 /// before is refused too while the queue is full; asking again later
 /// returns its id.
-fn submit(req: &Request, queue: &dyn JobQueue, admission: Admission) -> StoreResult<Response> {
+fn submit(req: &Request, queue: &dyn JobQueue, admission: &Admission) -> StoreResult<Response> {
     let key = req.header("idempotency-key");
     if key.is_some_and(|k| k.is_empty() || k.len() > MAX_KEY_LEN) {
         return Ok(Response::text(
@@ -717,6 +731,24 @@ fn submit(req: &Request, queue: &dyn JobQueue, admission: Admission) -> StoreRes
             ));
         }
     };
+    // Only groups the operator defined: a job can't invent an unlimited
+    // one, and a typo isn't silently a new group.
+    if let Some(group) = &job.group
+        && !admission.groups.contains_key(group)
+    {
+        let known: Vec<&str> = admission.groups.keys().map(String::as_str).collect();
+        return Ok(Response::text(
+            400,
+            format!(
+                "unknown group {group:?}; this raed has: {}\n",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ),
+        ));
+    }
     if job.after.len() > MAX_DEPENDENCIES {
         return Ok(Response::text(
             400,
@@ -756,6 +788,7 @@ fn submit(req: &Request, queue: &dyn JobQueue, admission: Admission) -> StoreRes
         delay: job.delay_ms.map(Duration::from_millis),
         after: &after,
         priority,
+        group: job.group.as_deref(),
     };
     let done = queue.enqueue_with(&job.name, &spec, options)?;
     #[derive(Serialize)]

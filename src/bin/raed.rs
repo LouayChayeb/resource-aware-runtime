@@ -18,6 +18,8 @@
 //!         [--max-memory-mb M]                most memory a job may ask for, and what jobs
 //!                                            that ask for none get (default: no limit)
 //!                                            (0 turns any of these three off)
+//!         [--group NAME=MAX]...              at most MAX jobs of group NAME run at once
+//!                                            (jobs join one with "group": "NAME")
 //!         [--token TOKEN]                    require `Authorization: Bearer TOKEN` on /jobs
 //!                                            (or set RAE_TOKEN, which `ps` can't show)
 //!
@@ -42,7 +44,23 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
-use runtime::service::{Backend, JobLimits, Service, ServiceConfig, stop_on_signals};
+use runtime::service::{Backend, GroupLimits, JobLimits, Service, ServiceConfig, stop_on_signals};
+
+/// Every `--group NAME=MAX`, e.g. `--group gpu=1 --group backup=2`.
+fn groups(args: &[String]) -> GroupLimits {
+    args.windows(2)
+        .filter(|w| w[0] == "--group")
+        .map(|w| {
+            let (name, max) = w[1]
+                .split_once('=')
+                .expect("--group needs NAME=MAX, e.g. gpu=1");
+            let max: u32 = max.parse().expect("--group NAME=MAX: MAX must be a number");
+            assert!(max >= 1, "--group {name}: MAX must be at least 1");
+            assert!(!name.is_empty(), "--group needs a name");
+            (name.to_string(), max)
+        })
+        .collect()
+}
 
 /// A whole number of seconds from `flag` (or `default`); 0 means none.
 fn secs_or_none(
@@ -102,6 +120,7 @@ fn main() {
             0 => None,
             n => Some(n),
         },
+        groups: groups(&args),
         job_limits: JobLimits {
             default_timeout: secs_or_none(&option, "--default-timeout-secs", 3600),
             max_timeout: secs_or_none(&option, "--max-timeout-secs", 24 * 3600),

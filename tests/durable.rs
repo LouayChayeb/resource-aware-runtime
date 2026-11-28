@@ -952,3 +952,76 @@ fn run_queue_still_returns_the_first_database_error() {
     assert!(run_queue(&q, &mut pool, 1).is_err());
     pool.shutdown();
 }
+
+fn in_group(group: &str) -> runtime::EnqueueOptions<'_> {
+    runtime::EnqueueOptions {
+        group: Some(group),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_group_never_runs_more_jobs_than_its_limit() {
+    let limits = [("gpu".to_string(), 1), ("io".to_string(), 2)].into();
+    let q = DurableQueue::open(temp_queue("groups"), 3)
+        .unwrap()
+        .with_groups(limits);
+    let gpu: Vec<i64> = (0..3)
+        .map(|i| {
+            q.enqueue_with(&format!("gpu {i}"), &sh("true"), in_group("gpu"))
+                .unwrap()
+                .id
+        })
+        .collect();
+    let io: Vec<i64> = (0..3)
+        .map(|i| {
+            q.enqueue_with(&format!("io {i}"), &sh("true"), in_group("io"))
+                .unwrap()
+                .id
+        })
+        .collect();
+    let plain = q.enqueue("plain", &sh("true")).unwrap();
+    // A group this runner wasn't told about: left for a runner that knows it.
+    let unknown = q
+        .enqueue_with("mystery", &sh("true"), in_group("mystery"))
+        .unwrap()
+        .id;
+
+    // One batch with room for everything: still only 1 gpu and 2 io.
+    let first: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(first, [gpu[0], io[0], io[1], plain]);
+    assert!(q.claim(10).unwrap().is_empty(), "both groups are full");
+
+    // A finished gpu job makes room for exactly one more.
+    q.complete(gpu[0], None).unwrap();
+    let next: Vec<i64> = q.claim(10).unwrap().iter().map(|j| j.id).collect();
+    assert_eq!(next, [gpu[1]]);
+    assert_eq!(
+        JobQueue::entry(&q, gpu[1])
+            .unwrap()
+            .unwrap()
+            .group
+            .as_deref(),
+        Some("gpu")
+    );
+    assert_eq!(
+        JobQueue::entry(&q, unknown).unwrap().unwrap().state,
+        "queued"
+    );
+}
+
+#[test]
+fn a_full_group_does_not_block_jobs_behind_it() {
+    let q = DurableQueue::open(temp_queue("groups-block"), 3)
+        .unwrap()
+        .with_groups([("gpu".to_string(), 1)].into());
+    // Many gpu jobs first, then one plain job, claimed one at a time.
+    for i in 0..20 {
+        q.enqueue_with(&format!("gpu {i}"), &sh("true"), in_group("gpu"))
+            .unwrap();
+    }
+    let plain = q.enqueue("plain", &sh("true")).unwrap();
+    assert_eq!(q.claim(1).unwrap()[0].name, "gpu 0");
+    // gpu is full: the 19 gpu jobs ahead of "plain" are not even candidates.
+    assert_eq!(q.claim(1).unwrap()[0].id, plain);
+}

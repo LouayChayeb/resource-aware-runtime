@@ -19,6 +19,13 @@
 //!   the current owner (`WHERE runner = $me`), so the stale result is
 //!   rejected. That check is called fencing. The job still ran twice:
 //!   at-least-once, as with every queue.
+//!
+//! - **Concurrency groups need a lock.** SQLite runs one claim at a time, so
+//!   counting a group's running jobs and claiming more is exact. Here two
+//!   runners could both count "one slot left" and both take it. A claim that
+//!   picked jobs of a group takes that group's advisory lock (in name order,
+//!   so two claims can't wait for each other), counts again, and admits only
+//!   what fits; the other runner counts after this claim commits.
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,9 +34,9 @@ use postgres::{Client, NoTls};
 
 use super::StoreResult;
 use super::queue::{
-    Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, JobOutput, JobQueue, ListFilter,
-    ProcessSpec, QueueEntry, RETRYABLE, RetryOutcome, dependency_failed_sql, group_deps,
-    priority_from_i64,
+    Backoff, CancelOutcome, ClaimedJob, EnqueueOptions, Enqueued, GroupLimits, JobOutput, JobQueue,
+    ListFilter, ProcessSpec, QueueEntry, RETRYABLE, RetryOutcome, admit, dependency_failed_sql,
+    group_deps, priority_from_i64, room,
 };
 use crate::isolation::cgroup::CgroupLimits;
 use crate::isolation::process::ProcessLimits;
@@ -104,7 +111,13 @@ const MIGRATIONS: &[&str] = &[
              DEFAULT (extract(epoch FROM now()) * 1000)::bigint;
     CREATE INDEX queue_jobs_by_turn
         ON queue_jobs(state, (queued_ms - priority * 30000), id);",
+    // 9: concurrency groups (see `GroupLimits`).
+    "ALTER TABLE queue_jobs ADD COLUMN grp TEXT;",
 ];
+
+/// Separates group advisory locks from the migration lock and anything
+/// else that uses advisory locks on the same database.
+const GROUP_LOCK_SPACE: &str = "raed-group:";
 
 pub struct PgQueue {
     /// Replaced by `client()` when the server closed it (restart, network
@@ -117,6 +130,7 @@ pub struct PgQueue {
     lease: Duration,
     max_attempts: u32,
     backoff: Backoff,
+    groups: GroupLimits,
 }
 
 fn opt_i64(v: Option<u64>) -> Option<i64> {
@@ -172,12 +186,19 @@ impl PgQueue {
             lease,
             max_attempts,
             backoff: Backoff::NONE,
+            groups: GroupLimits::new(),
         })
     }
 
     /// Makes failed jobs wait before they are retried.
     pub fn with_backoff(mut self, backoff: Backoff) -> Self {
         self.backoff = backoff;
+        self
+    }
+
+    /// Limits how many jobs of each group run at once (see `GroupLimits`).
+    pub fn with_groups(mut self, groups: GroupLimits) -> Self {
+        self.groups = groups;
         self
     }
 
@@ -243,6 +264,7 @@ impl JobQueue for PgQueue {
             delay,
             after,
             priority,
+            group,
         } = options;
         let delay_secs: Option<f64> = delay.map(|d| d.as_secs_f64());
         let l = &spec.limits;
@@ -252,11 +274,11 @@ impl JobQueue for PgQueue {
         let row = tx.query_opt(
             "INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
                                      cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key,
-                                     run_after, priority)
+                                     run_after, priority, grp)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                      CASE WHEN $11::float8 IS NULL THEN NULL
                           ELSE now() + $11::float8 * interval '1 second' END,
-                     $12)
+                     $12, $13)
              ON CONFLICT (idem_key) DO NOTHING
              RETURNING id",
             &[
@@ -272,6 +294,7 @@ impl JobQueue for PgQueue {
                 &key,
                 &delay_secs,
                 &(priority as i16),
+                &group,
             ],
         )?;
         let done = match row {
@@ -302,22 +325,77 @@ impl JobQueue for PgQueue {
         // A job waiting for one that failed or was cancelled can never run:
         // fail it now (see `dependency_failed_sql`).
         client.batch_execute(&dependency_failed_sql("queue_jobs"))?;
-        let rows = client.query(
+        let mut tx = client.transaction()?;
+        let count_running = |tx: &mut postgres::Transaction, groups: &[&String]| {
+            tx.query(
+                "SELECT grp, COUNT(*) FROM queue_jobs
+                  WHERE state = 'running' AND grp = ANY($1) GROUP BY grp",
+                &[&groups],
+            )
+            .map(|rows| {
+                rows.iter()
+                    .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1)))
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Groups with room, as far as this runner can tell without a lock:
+        // only their jobs (and ungrouped ones) are candidates, so a full
+        // group's waiting jobs can't take every candidate slot.
+        let known: Vec<&String> = self.groups.keys().collect();
+        let open: Vec<&String> = if known.is_empty() {
+            Vec::new()
+        } else {
+            let running = count_running(&mut tx, &known)?;
+            room(&self.groups, &running)
+                .into_iter()
+                .filter(|(_, n)| *n > 0)
+                .filter_map(|(g, _)| self.groups.get_key_value(&g).map(|(k, _)| k))
+                .collect()
+        };
+        let candidates: Vec<(i64, Option<String>)> = tx
+            .query(
+                "SELECT id, grp FROM queue_jobs
+                  WHERE state = 'queued' AND (run_after IS NULL OR run_after <= now())
+                    AND NOT EXISTS (SELECT 1 FROM job_deps d
+                                    JOIN queue_jobs p ON p.id = d.dep_id
+                                    WHERE d.job_id = queue_jobs.id AND p.state <> 'done')
+                    AND (grp IS NULL OR grp = ANY($2))
+                  ORDER BY queued_ms - priority * 30000, id LIMIT $1
+                  FOR UPDATE SKIP LOCKED",
+                &[&(limit as i64), &open],
+            )?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        // Exact count for the groups in this batch: lock them (sorted, so
+        // two claims never wait for each other in a cycle), then count
+        // again. A runner that claimed meanwhile has committed by now.
+        let mut batch_groups: Vec<&String> =
+            candidates.iter().filter_map(|(_, g)| g.as_ref()).collect();
+        batch_groups.sort();
+        batch_groups.dedup();
+        for g in &batch_groups {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                &[&format!("{GROUP_LOCK_SPACE}{g}")],
+            )?;
+        }
+        let room_now = if batch_groups.is_empty() {
+            Default::default()
+        } else {
+            room(&self.groups, &count_running(&mut tx, &batch_groups)?)
+        };
+        let admitted = admit(&candidates, room_now);
+        let rows = tx.query(
             "UPDATE queue_jobs
                 SET state = 'running', attempts = attempts + 1, runner = $1,
                     lease_until = now() + make_interval(secs => $2)
-              WHERE id IN (SELECT id FROM queue_jobs
-                           WHERE state = 'queued' AND (run_after IS NULL OR run_after <= now())
-                             AND NOT EXISTS (SELECT 1 FROM job_deps d
-                                             JOIN queue_jobs p ON p.id = d.dep_id
-                                             WHERE d.job_id = queue_jobs.id
-                                               AND p.state <> 'done')
-                           ORDER BY queued_ms - priority * 30000, id LIMIT $3
-                           FOR UPDATE SKIP LOCKED)
+              WHERE id = ANY($3)
               RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
                         cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
-            &[&self.runner, &self.lease.as_secs_f64(), &(limit as i64)],
+            &[&self.runner, &self.lease.as_secs_f64(), &admitted],
         )?;
+        tx.commit()?;
         let u = |v: Option<i64>| v.map(|v| v as u64);
         let mut jobs: Vec<ClaimedJob> = rows
             .iter()
@@ -422,7 +500,7 @@ impl JobQueue for PgQueue {
         let rows = client.query(
             &format!(
                 "SELECT id, name, state, attempts, last_error,
-                        (extract(epoch FROM run_after) * 1000)::bigint, priority
+                        (extract(epoch FROM run_after) * 1000)::bigint, priority, grp
                    FROM queue_jobs
                   WHERE ($1::text IS NULL OR state = $1) AND ($2::bigint IS NULL OR {cursor})
                   ORDER BY id {order} LIMIT $3"
@@ -449,7 +527,7 @@ impl JobQueue for PgQueue {
         let mut client = self.client()?;
         let row = client.query_opt(
             "SELECT id, name, state, attempts, last_error,
-                    (extract(epoch FROM run_after) * 1000)::bigint, priority
+                    (extract(epoch FROM run_after) * 1000)::bigint, priority, grp
                FROM queue_jobs WHERE id = $1",
             &[&id],
         )?;
@@ -500,9 +578,9 @@ impl JobQueue for PgQueue {
             &format!(
                 "INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds,
                                          wall_timeout_ms, cg_memory_max, cg_cpu_percent,
-                                         cg_max_pids, priority)
+                                         cg_max_pids, priority, grp)
                  SELECT name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                        cg_memory_max, cg_cpu_percent, cg_max_pids, priority
+                        cg_memory_max, cg_cpu_percent, cg_max_pids, priority, grp
                    FROM queue_jobs WHERE id = $1 AND {RETRYABLE}
                  RETURNING id"
             ),
@@ -594,6 +672,7 @@ fn entry_from_row(r: &postgres::Row) -> QueueEntry {
         last_error: r.get(4),
         run_after_ms: r.get(5),
         priority: priority_from_i64(r.get::<_, i16>(6) as i64),
+        group: r.get(7),
         after: Vec::new(),
     }
 }

@@ -27,7 +27,7 @@
 //!   execution, the normal guarantee of job queues. Jobs should therefore be
 //!   idempotent: running one twice must be harmless.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -290,6 +290,8 @@ pub struct QueueEntry {
     /// Jobs this one waits for, oldest first.
     pub after: Vec<i64>,
     pub priority: Priority,
+    /// Concurrency group, if any.
+    pub group: Option<String>,
 }
 
 /// Extra choices when submitting a job.
@@ -305,6 +307,8 @@ pub struct EnqueueOptions<'a> {
     pub after: &'a [i64],
     /// Earlier turn for higher priorities; see `PRIORITY_STEP_MS`.
     pub priority: Priority,
+    /// Concurrency group; see `GroupLimits`.
+    pub group: Option<&'a str>,
 }
 
 /// Milliseconds since the Unix epoch, on this machine's clock.
@@ -402,7 +406,50 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 1;
     ALTER TABLE jobs ADD COLUMN queued_ms INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX jobs_by_turn ON jobs(state, (queued_ms - priority * 30000), id);",
+    // 9: concurrency groups (see `GroupLimits`).
+    "ALTER TABLE jobs ADD COLUMN grp TEXT;",
 ];
+
+/// How many jobs of each group may run at once, across every runner that
+/// uses the queue with the same limits. A job names its group when it is
+/// submitted; the limits belong to whoever runs the queue (`raed --group
+/// gpu=1`), so a client can't raise them. A runner that doesn't know a
+/// job's group leaves the job for one that does.
+pub type GroupLimits = BTreeMap<String, u32>;
+
+/// Of `candidates` (id and group, in claim order), the ones that may start:
+/// every ungrouped one, and per group at most its `room` (its limit minus
+/// the jobs of it already running). The rest stay queued.
+pub(crate) fn admit(
+    candidates: &[(i64, Option<String>)],
+    mut room: HashMap<String, i64>,
+) -> Vec<i64> {
+    candidates
+        .iter()
+        .filter(|(_, group)| match group {
+            None => true,
+            Some(g) => match room.get_mut(g) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    true
+                }
+                _ => false,
+            },
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Room per group: its limit minus `running` (group, jobs running).
+pub(crate) fn room(limits: &GroupLimits, running: &[(String, i64)]) -> HashMap<String, i64> {
+    limits
+        .iter()
+        .map(|(g, &max)| {
+            let busy = running.iter().find(|(r, _)| r == g).map_or(0, |(_, n)| *n);
+            (g.clone(), i64::from(max) - busy)
+        })
+        .collect()
+}
 
 /// How much head start one priority level gives: a high-priority job is
 /// claimed before normal ones submitted up to 30 s earlier, and before low
@@ -462,6 +509,7 @@ pub struct DurableQueue {
     conn: Mutex<Connection>,
     max_attempts: u32,
     backoff: Backoff,
+    groups: GroupLimits,
 }
 
 /// How long a failed job waits before its next try.
@@ -549,12 +597,19 @@ impl DurableQueue {
             conn: Mutex::new(conn),
             max_attempts,
             backoff: Backoff::NONE,
+            groups: GroupLimits::new(),
         })
     }
 
     /// Makes failed jobs wait before they are retried.
     pub fn with_backoff(mut self, backoff: Backoff) -> Self {
         self.backoff = backoff;
+        self
+    }
+
+    /// Limits how many jobs of each group run at once (see `GroupLimits`).
+    pub fn with_groups(mut self, groups: GroupLimits) -> Self {
+        self.groups = groups;
         self
     }
 
@@ -592,6 +647,7 @@ impl DurableQueue {
             delay,
             after,
             priority,
+            group,
         } = options;
         let run_after = delay.map(|d| now_ms() + d.as_millis() as i64);
         let args: String = spec
@@ -609,8 +665,8 @@ impl DurableQueue {
         let inserted = tx.query_row(
             "INSERT INTO jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
                                cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key, run_after,
-                               priority, queued_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                               priority, queued_ms, grp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT (idem_key) DO NOTHING
              RETURNING id",
             params![
@@ -627,6 +683,7 @@ impl DurableQueue {
                 run_after,
                 priority as i64,
                 now_ms(),
+                group,
             ],
             |r| r.get::<_, i64>(0),
         );
@@ -667,47 +724,82 @@ impl DurableQueue {
         // A job waiting for one that failed or was cancelled can never run:
         // fail it now. A chain fails one link per claim, a moment apart.
         tx.execute(&dependency_failed_sql("jobs"), [])?;
+        // Groups with room now. Only their jobs (and ungrouped ones) are
+        // candidates, so a full group's waiting jobs can't fill every
+        // candidate slot and stop everything else from being claimed. The
+        // count is exact: this transaction holds the write lock.
+        let running: Vec<(String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT grp, COUNT(*) FROM jobs
+                  WHERE state = 'running' AND grp IS NOT NULL GROUP BY grp",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let room = room(&self.groups, &running);
+        let open: Vec<&String> = room
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(g, _)| g)
+            .collect();
+        let candidates: Vec<(i64, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, grp FROM jobs
+                  WHERE state = 'queued' AND (run_after IS NULL OR run_after <= ?2)
+                    AND NOT EXISTS (SELECT 1 FROM job_deps d
+                                    JOIN jobs p ON p.id = d.dep_id
+                                    WHERE d.job_id = jobs.id AND p.state <> 'done')
+                    AND (grp IS NULL OR grp IN (SELECT value FROM json_each(?3)))
+                  ORDER BY queued_ms - priority * 30000, id LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(
+                params![limit as i64, now_ms(), serde_json::to_string(&open)?],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            rows.collect::<Result<_, _>>()?
+        };
+        // Several jobs of one group in this batch: only as many as it has
+        // room for.
+        let admitted = admit(&candidates, room);
         let claimed = {
             let mut stmt = tx.prepare(
                 "UPDATE jobs SET state = 'running', attempts = attempts + 1, runner_pid = ?1
-                 WHERE id IN (SELECT id FROM jobs
-                              WHERE state = 'queued' AND (run_after IS NULL OR run_after <= ?3)
-                                AND NOT EXISTS (SELECT 1 FROM job_deps d
-                                                JOIN jobs p ON p.id = d.dep_id
-                                                WHERE d.job_id = jobs.id AND p.state <> 'done')
-                              ORDER BY queued_ms - priority * 30000, id LIMIT ?2)
+                 WHERE id IN (SELECT value FROM json_each(?2))
                  RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
                            cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
             )?;
-            let rows = stmt.query_map(params![runner_pid, limit as i64, now_ms()], |r| {
-                let args: String = r.get(3)?;
-                let u = |v: Option<i64>| v.map(|v| v as u64);
-                Ok(ClaimedJob {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    spec: ProcessSpec {
-                        program: r.get(2)?,
-                        args: if args.is_empty() {
-                            Vec::new()
-                        } else {
-                            args.split(ARG_SEPARATOR).map(str::to_string).collect()
-                        },
-                        limits: ProcessLimits {
-                            memory: u(r.get(4)?),
-                            cpu_seconds: u(r.get(5)?),
-                            wall_timeout: r
-                                .get::<_, Option<i64>>(6)?
-                                .map(|ms| Duration::from_millis(ms as u64)),
-                            cgroup: CgroupLimits {
-                                memory_max: u(r.get(7)?),
-                                cpu_percent: r.get::<_, Option<i64>>(8)?.map(|v| v as u32),
-                                max_pids: u(r.get(9)?),
+            let rows = stmt.query_map(
+                params![runner_pid, serde_json::to_string(&admitted)?],
+                |r| {
+                    let args: String = r.get(3)?;
+                    let u = |v: Option<i64>| v.map(|v| v as u64);
+                    Ok(ClaimedJob {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        spec: ProcessSpec {
+                            program: r.get(2)?,
+                            args: if args.is_empty() {
+                                Vec::new()
+                            } else {
+                                args.split(ARG_SEPARATOR).map(str::to_string).collect()
+                            },
+                            limits: ProcessLimits {
+                                memory: u(r.get(4)?),
+                                cpu_seconds: u(r.get(5)?),
+                                wall_timeout: r
+                                    .get::<_, Option<i64>>(6)?
+                                    .map(|ms| Duration::from_millis(ms as u64)),
+                                cgroup: CgroupLimits {
+                                    memory_max: u(r.get(7)?),
+                                    cpu_percent: r.get::<_, Option<i64>>(8)?.map(|v| v as u32),
+                                    max_pids: u(r.get(9)?),
+                                },
                             },
                         },
-                    },
-                    attempt: r.get::<_, i64>(10)? as u32,
-                })
-            })?;
+                        attempt: r.get::<_, i64>(10)? as u32,
+                    })
+                },
+            )?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
         tx.commit()?;
@@ -854,7 +946,7 @@ impl DurableQueue {
             ("ASC", "id > ?2")
         };
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, name, state, attempts, last_error, run_after, priority FROM jobs
+            "SELECT id, name, state, attempts, last_error, run_after, priority, grp FROM jobs
              WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR {cursor})
              ORDER BY id {order} LIMIT ?3"
         ))?;
@@ -868,6 +960,7 @@ impl DurableQueue {
                 last_error: r.get(4)?,
                 run_after_ms: r.get(5)?,
                 priority: priority_from_i64(r.get(6)?),
+                group: r.get(7)?,
                 after: Vec::new(),
             })
         })?;
@@ -962,9 +1055,9 @@ impl JobQueue for DurableQueue {
                 &format!(
                     "INSERT INTO jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
                                        cg_memory_max, cg_cpu_percent, cg_max_pids, priority,
-                                       queued_ms)
+                                       grp, queued_ms)
                      SELECT name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                            cg_memory_max, cg_cpu_percent, cg_max_pids, priority, ?2
+                            cg_memory_max, cg_cpu_percent, cg_max_pids, priority, grp, ?2
                        FROM jobs WHERE id = ?1 AND {RETRYABLE}
                      RETURNING id"
                 ),
@@ -1016,7 +1109,8 @@ impl JobQueue for DurableQueue {
     fn entry(&self, id: i64) -> StoreResult<Option<QueueEntry>> {
         let conn = self.conn.lock().unwrap();
         let row = conn.query_row(
-            "SELECT id, name, state, attempts, last_error, run_after, priority FROM jobs WHERE id = ?1",
+            "SELECT id, name, state, attempts, last_error, run_after, priority, grp
+               FROM jobs WHERE id = ?1",
             [id],
             |r| {
                 Ok(QueueEntry {
@@ -1027,6 +1121,7 @@ impl JobQueue for DurableQueue {
                     last_error: r.get(4)?,
                     run_after_ms: r.get(5)?,
                     priority: priority_from_i64(r.get(6)?),
+                    group: r.get(7)?,
                     after: Vec::new(),
                 })
             },

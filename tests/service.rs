@@ -25,6 +25,7 @@ fn config(name: &str) -> ServiceConfig {
         retention: None,
         max_queued: None,
         job_limits: Default::default(),
+        groups: Default::default(),
     }
 }
 
@@ -199,6 +200,7 @@ fn two_services_share_one_postgres_queue() {
         retention: None,
         max_queued: None,
         job_limits: Default::default(),
+        groups: Default::default(),
     };
     let a = match Service::start(pg("127.0.0.1:0")) {
         Ok(s) => s,
@@ -1024,4 +1026,47 @@ fn service_wide_job_limits_fill_in_defaults_and_refuse_too_much() {
         ..config("limits-wrong")
     };
     assert!(Service::start(wrong).is_err());
+}
+
+#[test]
+fn jobs_in_a_group_take_turns() {
+    let cfg = ServiceConfig {
+        groups: [("gpu".to_string(), 1)].into(),
+        workers: 3,
+        ..config("groups")
+    };
+    let service = Service::start(cfg).unwrap();
+    let addr = service.addr();
+    let (status, body) = post(
+        addr,
+        "/jobs",
+        r#"{"name":"x","program":"true","group":"gpus"}"#,
+    )
+    .unwrap();
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert!(
+        body.contains("unknown group \"gpus\"; this raed has: gpu"),
+        "{body}"
+    );
+
+    let job = r#"{"name":"train","program":"sleep","args":["0.3"],"group":"gpu"}"#;
+    for _ in 0..3 {
+        assert_eq!(post(addr, "/jobs", job).unwrap().0, "HTTP/1.1 201 Created");
+    }
+    // 3 free workers, but never more than one "gpu" job running.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut most = 0;
+    loop {
+        let all = jobs(&service);
+        assert!(all.iter().all(|j| j.group.as_deref() == Some("gpu")));
+        most = most.max(all.iter().filter(|j| j.state == "running").count());
+        if all.iter().all(|j| j.state == "done") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{all:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(most, 1);
+    service.stop();
+    service.wait().unwrap();
 }

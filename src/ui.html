@@ -149,6 +149,8 @@
         <input id="delay" type="number" min="1" placeholder="right away">
         <label for="priority">Priority</label>
         <select id="priority"><option value="normal">normal</option><option value="high">high</option><option value="low">low</option></select>
+        <label for="group">Group (as set with --group)</label>
+        <input id="group" placeholder="none">
         <label for="after">After jobs (ids, comma-separated)</label>
         <input id="after" class="mono" placeholder="e.g. 3, 4">
       </details>
@@ -271,9 +273,10 @@ function renderRows() {
       el("td", {}, (() => {
         const b = el("button", { type: "button", className: "link", title: "Show its output" }, j.name);
         b.onclick = () => showOutput(j);
-        if (j.priority === "high" || j.priority === "low") {
-          return el("span", {}, b, el("span", { className: "prio" }, " " + j.priority));
-        }
+        const tags = [];
+        if (j.priority === "high" || j.priority === "low") tags.push(j.priority);
+        if (j.group) tags.push("group " + j.group);
+        if (tags.length) return el("span", {}, b, el("span", { className: "prio" }, " " + tags.join(" · ")));
         return b;
       })()),
       el("td", {}, el("span", { className: "badge s-" + j.state }, j.state)),
@@ -294,6 +297,10 @@ function note(j) {
   }
   if (j.state === "queued" && j.run_after_ms && j.run_after_ms > Date.now()) {
     return "starts at " + new Date(j.run_after_ms).toLocaleTimeString();
+  }
+  // Only a hint: jobs of the group running elsewhere may be off this page.
+  if (j.state === "queued" && j.group && jobs.some((x) => x.group === j.group && x.state === "running")) {
+    return "waits for group " + j.group;
   }
   return j.last_error || "";
 }
@@ -412,6 +419,7 @@ $("form").addEventListener("submit", async (ev) => {
   if (after.some((s) => !/^\d+$/.test(s))) { say("After jobs: job ids separated by commas", true); return; }
   if (after.length) job.after = after.map(Number);
   if ($("priority").value !== "normal") job.priority = $("priority").value;
+  if ($("group").value.trim()) job.group = $("group").value.trim();
 
   $("submit").disabled = true;
   try {
@@ -444,7 +452,7 @@ $("tokenform").addEventListener("submit", (ev) => {
 document.querySelectorAll("[data-ex]").forEach((b) => b.addEventListener("click", () => {
   const ex = EXAMPLES[b.dataset.ex];
   $("name").value = ex.name; $("program").value = ex.program; $("args").value = ex.args;
-  $("timeout").value = ex.timeout || ""; $("mem").value = ""; $("cpu").value = ""; $("delay").value = ""; $("after").value = ""; $("priority").value = "normal";
+  $("timeout").value = ex.timeout || ""; $("mem").value = ""; $("cpu").value = ""; $("delay").value = ""; $("after").value = ""; $("priority").value = "normal"; $("group").value = "";
   if (ex.timeout) document.querySelector("details").open = true;
 }));
 
