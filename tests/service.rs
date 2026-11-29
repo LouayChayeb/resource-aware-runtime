@@ -1325,3 +1325,53 @@ fn resource_aware_admission_runs_only_what_fits_in_memory() {
     assert_eq!(most_running_with_memory_budget(100), 1);
     assert!(most_running_with_memory_budget(1000) >= 2);
 }
+
+#[test]
+fn a_job_queued_by_another_raed_wakes_an_idle_one_at_once() {
+    use runtime::{JobQueue, PgQueue, ProcessSpec};
+    let url = database_url();
+    let schema = format!("notify_{}", std::process::id());
+    let cfg = ServiceConfig {
+        backend: Backend::Postgres {
+            url: url.clone(),
+            schema: schema.clone(),
+            lease: Duration::from_secs(30),
+        },
+        ..config("notify")
+    };
+    let service = match Service::start(cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL ({e}); start it with ./scripts/postgres.sh up");
+            return;
+        }
+    };
+    let addr = service.addr();
+    // Another raed's queue handle: its jobs can't wake this raed in-process.
+    let elsewhere = PgQueue::connect(&url, &schema, Duration::from_secs(30), 2).unwrap();
+    let mut slowest = Duration::ZERO;
+    // After 700 and 1000 ms idle, the runner's next look is 240 and 260 ms
+    // away (see an_idle_raed_starts_a_new_job_at_once).
+    for pause in [700, 1000] {
+        thread::sleep(Duration::from_millis(pause));
+        let start = Instant::now();
+        let id = elsewhere
+            .enqueue("from elsewhere", &ProcessSpec::new("true"))
+            .unwrap();
+        loop {
+            let (_, job) = get(addr, &format!("/jobs/{id}")).unwrap();
+            if serde_json::from_str::<JobView>(&job).unwrap().state == "done" {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(2));
+        }
+        slowest = slowest.max(start.elapsed());
+    }
+    service.stop();
+    service.wait().unwrap();
+    if let Ok(mut c) = postgres::Client::connect(&url, postgres::NoTls) {
+        let _ = c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"));
+    }
+    assert!(slowest < Duration::from_millis(150), "slowest: {slowest:?}");
+}

@@ -160,11 +160,7 @@ impl PgQueue {
         lease: Duration,
         max_attempts: u32,
     ) -> StoreResult<Self> {
-        let valid = !schema.is_empty()
-            && schema
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-        if !valid {
+        if !valid_schema(schema) {
             return Err(format!("invalid schema name {schema:?}").into());
         }
         let mut client = Client::connect(url, NoTls)?;
@@ -202,6 +198,61 @@ impl PgQueue {
             backoff: Backoff::NONE,
             groups: GroupLimits::new(),
         })
+    }
+
+    /// The notification channel of this queue's schema.
+    fn channel(&self) -> String {
+        channel_for(&self.schema)
+    }
+
+    /// Calls `on_new_job` whenever a job is queued in `schema`, by any raed
+    /// (PostgreSQL LISTEN/NOTIFY), until `stop` is set. Runs on its own
+    /// connection and thread; reconnects after errors. An idle runner woken
+    /// this way starts a job queued elsewhere at once, instead of at its
+    /// next look (up to 320 ms later).
+    pub fn listen(
+        url: &str,
+        schema: &str,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        on_new_job: impl Fn() + Send + 'static,
+    ) -> StoreResult<std::thread::JoinHandle<()>> {
+        use postgres::fallible_iterator::FallibleIterator;
+        use std::sync::atomic::Ordering;
+        if !valid_schema(schema) {
+            return Err(format!("invalid schema name {schema:?}").into());
+        }
+        let (url, channel) = (url.to_string(), channel_for(schema));
+        Ok(std::thread::Builder::new()
+            .name("listen".into())
+            .spawn(move || {
+                let mut wait = Duration::from_millis(100);
+                while !stop.load(Ordering::SeqCst) {
+                    let connected = Client::connect(&url, NoTls).and_then(|mut client| {
+                        // The channel name is made of the schema name, which
+                        // `connect` allows only [a-z0-9_] for.
+                        client.batch_execute(&format!("LISTEN {channel}"))?;
+                        Ok(client)
+                    });
+                    let mut client = match connected {
+                        Ok(client) => client,
+                        Err(_) => {
+                            std::thread::sleep(wait);
+                            wait = (wait * 2).min(Duration::from_secs(5));
+                            continue;
+                        }
+                    };
+                    wait = Duration::from_millis(100);
+                    while !stop.load(Ordering::SeqCst) {
+                        // Short timeouts, so a stop isn't held up.
+                        let mut notes = client.notifications();
+                        match notes.timeout_iter(Duration::from_millis(200)).next() {
+                            Ok(Some(_)) => on_new_job(),
+                            Ok(None) => {}
+                            Err(_) => break, // connection lost: reconnect
+                        }
+                    }
+                }
+            })?)
     }
 
     /// Makes failed jobs wait before they are retried.
@@ -485,6 +536,11 @@ impl JobQueue for PgQueue {
                 created: false,
             },
         };
+        if done.created {
+            // Delivered to every listening raed when (and only if) this
+            // transaction commits: see `listen`.
+            tx.execute("SELECT pg_notify($1, '')", &[&self.channel()])?;
+        }
         tx.commit()?;
         Ok(done)
     }
@@ -688,6 +744,9 @@ impl JobQueue for PgQueue {
                 &[&id, &key],
             )?
             .map(|r| r.get(0));
+        if new_id.is_some() {
+            client.execute("SELECT pg_notify($1, '')", &[&self.channel()])?;
+        }
         if new_id.is_none()
             && let Some(key) = key
             && let Some(row) =
@@ -829,6 +888,20 @@ impl JobQueue for PgQueue {
         )?;
         Ok(row.get::<_, i64>(0) as u64)
     }
+}
+
+/// Schema names become SQL identifiers (search_path, LISTEN), so only
+/// [a-z0-9_] are allowed.
+fn valid_schema(schema: &str) -> bool {
+    !schema.is_empty()
+        && schema
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// The channel new jobs of `schema` are announced on.
+fn channel_for(schema: &str) -> String {
+    format!("raed_jobs_{schema}")
 }
 
 fn schedule_from_row(r: &postgres::Row) -> Schedule {

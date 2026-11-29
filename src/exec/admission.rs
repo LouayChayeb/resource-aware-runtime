@@ -209,6 +209,14 @@ impl CgroupGauge {
 
 impl Gauge for CgroupGauge {
     fn read(&mut self) -> Reading {
+        self.read_at(std::time::Instant::now())
+    }
+}
+
+impl CgroupGauge {
+    /// `read`, as if it were `now` (tests pass exact times instead of
+    /// sleeping, which a busy machine stretches).
+    pub fn read_at(&mut self, now: std::time::Instant) -> Reading {
         let memory_used = std::fs::read_to_string(self.dir.join("memory.current"))
             .ok()
             .and_then(|s| s.trim().parse().ok());
@@ -225,7 +233,6 @@ impl Gauge for CgroupGauge {
                     .parse()
                     .ok()
             });
-        let now = std::time::Instant::now();
         let memory_stall_pct = match (total, self.last) {
             (Some(total), Some((then, before))) => {
                 let elapsed = now.duration_since(then).as_micros().max(1) as f64;
@@ -723,14 +730,18 @@ mod tests {
         std::fs::write(dir.join("memory.current"), "123456789\n").unwrap();
         std::fs::write(dir.join("memory.pressure"), pressure(1_000_000)).unwrap();
         let mut g = CgroupGauge::at(&dir);
-        let first = g.read();
+        let t0 = std::time::Instant::now();
+        let first = g.read_at(t0);
         assert_eq!(first.memory_used, Some(123_456_789));
         assert_eq!(first.memory_stall_pct, None, "no earlier total to compare");
-        std::thread::sleep(Duration::from_millis(200));
-        // 100 ms of stall within ~200 ms: about 50 %.
+        // 100 ms of stall in 200 ms: 50 %, exactly (no sleeping: a busy
+        // machine stretched a real 200 ms sleep and failed this test once).
         std::fs::write(dir.join("memory.pressure"), pressure(1_100_000)).unwrap();
-        let pct = g.read().memory_stall_pct.unwrap();
-        assert!((25.0..=55.0).contains(&pct), "{pct}");
+        let pct = g
+            .read_at(t0 + Duration::from_millis(200))
+            .memory_stall_pct
+            .unwrap();
+        assert_eq!(pct, 50.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

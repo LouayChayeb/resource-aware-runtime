@@ -262,6 +262,7 @@ pub struct Service {
     runner: Option<JoinHandle<StoreResult<RunnerStats>>>,
     janitor: Option<JoinHandle<()>>,
     scheduler: Option<JoinHandle<()>>,
+    listener: Option<JoinHandle<()>>,
     /// Wakes the idle runner: a job was accepted, or it's time to stop.
     wake: Arc<Wake>,
 }
@@ -313,6 +314,20 @@ impl Service {
         let run = history.start_run(config.workers, pool.scheduler_name(), "raed")?;
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(Wake::default());
+        // On PostgreSQL, a job queued through another raed wakes this one at
+        // once (LISTEN/NOTIFY) instead of at its next look.
+        let listener = match &config.backend {
+            Backend::Postgres { url, schema, .. } => {
+                let wake = Arc::clone(&wake);
+                Some(PgQueue::listen(
+                    url,
+                    schema,
+                    Arc::clone(&stop),
+                    move || wake.notify(),
+                )?)
+            }
+            Backend::Sqlite { .. } => None,
+        };
 
         let runner = {
             let (queue, stop, wake) = (Arc::clone(&queue), Arc::clone(&stop), Arc::clone(&wake));
@@ -420,6 +435,7 @@ impl Service {
             runner: Some(runner),
             janitor,
             scheduler: Some(scheduler),
+            listener,
             wake,
         })
     }
@@ -447,6 +463,9 @@ impl Service {
         }
         if let Some(scheduler) = self.scheduler.take() {
             scheduler.join().map_err(|_| "scheduler thread panicked")?;
+        }
+        if let Some(listener) = self.listener.take() {
+            listener.join().map_err(|_| "listener thread panicked")?;
         }
         self.http.take(); // stops the HTTP server
         Ok(stats)
