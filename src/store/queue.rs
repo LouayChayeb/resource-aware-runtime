@@ -828,38 +828,43 @@ impl DurableQueue {
         let tx = conn.transaction()?;
         // ON CONFLICT DO NOTHING: a key already in the table inserts nothing
         // and returns no row, instead of failing.
-        let inserted = tx.query_row(
-            "INSERT INTO jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
+        // prepare_cached: compiled once per connection, not on every call
+        // (the parser showed in `perf` under load; see scripts/load.sh).
+        let inserted = tx
+            .prepare_cached(
+                "INSERT INTO jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
                                cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key, run_after,
                                priority, queued_ms, grp)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT (idem_key) DO NOTHING
              RETURNING id",
-            params![
-                name,
-                spec.program,
-                args,
-                opt_u64(l.memory),
-                opt_u64(l.cpu_seconds),
-                l.wall_timeout.map(|d| d.as_millis() as i64),
-                opt_u64(l.cgroup.memory_max),
-                l.cgroup.cpu_percent.map(i64::from),
-                opt_u64(l.cgroup.max_pids),
-                key,
-                run_after,
-                priority as i64,
-                now_ms(),
-                group,
-            ],
-            |r| r.get::<_, i64>(0),
-        );
+            )?
+            .query_row(
+                params![
+                    name,
+                    spec.program,
+                    args,
+                    opt_u64(l.memory),
+                    opt_u64(l.cpu_seconds),
+                    l.wall_timeout.map(|d| d.as_millis() as i64),
+                    opt_u64(l.cgroup.memory_max),
+                    l.cgroup.cpu_percent.map(i64::from),
+                    opt_u64(l.cgroup.max_pids),
+                    key,
+                    run_after,
+                    priority as i64,
+                    now_ms(),
+                    group,
+                ],
+                |r| r.get::<_, i64>(0),
+            );
         let done = match inserted {
             Ok(id) => {
                 for dep in after {
-                    tx.execute(
+                    tx.prepare_cached(
                         "INSERT OR IGNORE INTO job_deps (job_id, dep_id) VALUES (?1, ?2)",
-                        params![id, dep],
-                    )?;
+                    )?
+                    .execute(params![id, dep])?;
                 }
                 Enqueued { id, created: true }
             }
@@ -898,7 +903,8 @@ impl DurableQueue {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // A job waiting for one that failed or was cancelled can never run:
         // fail it now. A chain fails one link per claim, a moment apart.
-        tx.execute(&dependency_failed_sql("jobs"), [])?;
+        tx.prepare_cached(&dependency_failed_sql("jobs"))?
+            .execute([])?;
         // Which jobs: picked inside the UPDATE when this runner has no
         // groups (the common case: one statement; jobs of any group are left
         // for a runner that knows it), or chosen by `admit_grouped` first.
@@ -928,7 +934,8 @@ impl DurableQueue {
                 )
             };
         let claimed = {
-            let mut stmt = tx.prepare(&format!(
+            // Cached by its text: one of two texts, so both stay compiled.
+            let mut stmt = tx.prepare_cached(&format!(
                 "UPDATE jobs SET state = 'running', attempts = attempts + 1, runner_pid = ?1
                  WHERE id IN ({ids})
                  RETURNING id, name, program, args, memory, cpu_seconds, wall_timeout_ms,
@@ -983,16 +990,18 @@ impl DurableQueue {
         let conn = self.conn.lock().unwrap();
         let me = std::process::id() as i64;
         let changed = match error {
-            None => conn.execute(
-                "UPDATE jobs SET state = 'done', runner_pid = NULL, last_error = NULL
-                 WHERE id = ?1 AND state = 'running' AND runner_pid = ?2",
-                params![id, me],
-            )?,
+            None => conn
+                .prepare_cached(
+                    "UPDATE jobs SET state = 'done', runner_pid = NULL, last_error = NULL
+                     WHERE id = ?1 AND state = 'running' AND runner_pid = ?2",
+                )?
+                .execute(params![id, me])?,
             // A retry waits: d = min(base << (attempts - 1), cap), then
             // d/2 plus a jitter in 0..=d/2 derived from the id (see Backoff).
             // With no backoff, d = 0 and the job is due at once.
-            Some(e) => conn.execute(
-                "UPDATE jobs SET runner_pid = NULL, last_error = ?3,
+            Some(e) => conn
+                .prepare_cached(
+                    "UPDATE jobs SET runner_pid = NULL, last_error = ?3,
                     run_after = CASE
                         WHEN NOT cancel_requested AND attempts < ?4
                         THEN ?5 + min(?6 << min(attempts - 1, 20), ?7) / 2
@@ -1003,7 +1012,8 @@ impl DurableQueue {
                                  WHEN attempts >= ?4 THEN 'failed'
                                  ELSE 'queued' END
                  WHERE id = ?1 AND state = 'running' AND runner_pid = ?2",
-                params![
+                )?
+                .execute(params![
                     id,
                     me,
                     e,
@@ -1011,8 +1021,7 @@ impl DurableQueue {
                     now_ms(),
                     self.backoff.base_ms(),
                     self.backoff.cap_ms()
-                ],
-            )?,
+                ])?,
         };
         Ok(changed == 1)
     }

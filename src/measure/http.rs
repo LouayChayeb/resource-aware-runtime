@@ -213,6 +213,14 @@ impl HttpServer {
                                     Err(TrySendError::Disconnected(_)) => return,
                                 }
                             }
+                            // Nothing waiting: sleep until a connection
+                            // arrives (or 50 ms pass, to check `stop`).
+                            // A fixed 10 ms sleep here made every request
+                            // wait for the end of the nap: the median submit
+                            // took 10.3 ms whatever else changed.
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                wait_for_connection(&listener, 50)
+                            }
                             Err(_) => thread::sleep(Duration::from_millis(10)),
                         }
                     }
@@ -239,6 +247,20 @@ impl Drop for HttpServer {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
+    }
+}
+
+/// Blocks until `listener` has a connection waiting or `timeout_ms` passed.
+fn wait_for_connection(listener: &TcpListener, timeout_ms: i32) {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for a socket we own; poll only reads/writes it.
+    unsafe {
+        libc::poll(&mut fd, 1, timeout_ms);
     }
 }
 

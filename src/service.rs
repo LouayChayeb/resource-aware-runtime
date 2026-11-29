@@ -585,7 +585,11 @@ fn route(
             415,
             "send JSON (Content-Type: application/json)\n",
         )),
-        ("POST", "/jobs") => submit(req, queue, admission).inspect(|r| wake_on_new_job(r, wake)),
+        ("POST", "/jobs") => submit(req, queue, admission).inspect(|r| {
+            if starts_now(req) {
+                wake_on_new_job(r, wake)
+            }
+        }),
         ("POST", _) if path.starts_with("/jobs/") && path.ends_with("/retry") => retry(
             &path["/jobs/".len()..path.len() - "/retry".len()],
             req,
@@ -671,6 +675,17 @@ fn wake_on_new_job(response: &Response, wake: &Wake) {
     if response.status == 201 {
         wake.notify();
     }
+}
+
+/// Whether a submitted job could start at once: no delay and nothing to
+/// wait for. Waking the runner for a job due in an hour only makes it claim
+/// (and hold the database) for nothing.
+fn starts_now(req: &Request) -> bool {
+    let Ok(job) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+        return false;
+    };
+    job["delay_ms"].as_u64().unwrap_or(0) == 0
+        && job["after"].as_array().is_none_or(|after| after.is_empty())
 }
 
 /// The route a path belongs to, as a fixed label for metrics.
