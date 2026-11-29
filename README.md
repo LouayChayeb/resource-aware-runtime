@@ -13,7 +13,7 @@ Built on Linux (Ubuntu under WSL2). Concepts behind each part: [docs/LEARN.md](d
 |---|---|
 | **Use the machine fully, without overloading it** | A fixed pool of workers; a bounded queue that pushes back or refuses when full; a memory budget jobs reserve from; swappable schedulers (FIFO, skip-ahead, priority with aging); a work-stealing pool for jobs that spawn jobs; in `raed`, resource-aware admission (a job starts only if its learned CPU and memory needs fit), priorities without starvation, concurrency groups for scarce resources (`--group gpu=1`) and a queue limit that answers 503. |
 | **One bad job never hurts the others** | Panics are caught per job; process jobs run under memory, CPU-time and wall-clock limits, optionally in their own cgroup, with service-wide defaults and ceilings; jobs can be cancelled; slow HTTP clients are cut off; the service needs a token to be exposed and only answers local requests without one. |
-| **An accepted job is never lost** | Jobs are written to SQLite or PostgreSQL before `raed` answers; a crashed runner's jobs are recovered; on PostgreSQL several `raed`s share one queue with leases and fencing; a database outage is waited out, results kept until they can be saved; retries back off exponentially with jitter; idempotency keys make resubmitting safe. |
+| **An accepted job is never lost** | Jobs are written to SQLite or PostgreSQL before `raed` answers; a crashed runner's jobs are recovered (and die with it, so they don't run on as orphans); on PostgreSQL several `raed`s share one queue with leases and fencing; a database outage is waited out, results kept until they can be saved; retries back off exponentially with jitter; idempotency keys make resubmitting safe. Checked by a chaos harness (killed, frozen and disconnected `raed`s) and by random histories against a model of the rules (see [How the promises are tested](#how-the-promises-are-tested)). |
 | **Always know what happened** | Per-job CPU time, memory, wait and run time, and what each job printed; every attempt in a history database; live Prometheus metrics (jobs, queue states, API requests) and a Grafana dashboard; a web page showing every job's state. |
 
 Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (`after`).
@@ -29,10 +29,15 @@ Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (
 | This crate's allocator as the global allocator | about equal to glibc at 8 workers |
 | A `Release` weakened to `Relaxed` in the lock-free queue | passed the stress test 3/3, caught at once by loom |
 | Idle `raed` holding one delayed job, CPU over 2 s | 2,050 ms before the polling fix, 60 ms after |
-| Idle `raed` on PostgreSQL, transactions per second it costs the database | 132 → 90 (claim in one round trip) → 6 (idle backoff + wake on submit) |
+| Idle `raed` on PostgreSQL, transactions per second it costs the database | 132 → 90 (claim in one round trip) → 6 (idle backoff + wake on submit); 8 with schedules and the NOTIFY listener |
 | 6 runners racing for a concurrency group of 2 (PostgreSQL) | never more than 2; 10–12 at once without the advisory lock |
 | PostgreSQL restarted under a running `raed` (12 jobs) | all done, one attempt each, no history record lost |
-| Queue alone, claim 8 + complete each (`cargo bench --bench claim`) | SQLite ~2,600 jobs/s; PostgreSQL ~200 jobs/s, bound by ~3 ms per round trip (WSL2 to Docker); groups cost no measurable extra |
+| Queue alone, claim 8 + complete each (`cargo bench --bench claim`) | SQLite ~2,600 jobs/s; PostgreSQL ~200 jobs/s (each complete is its own commit, which waits ~5 ms for the disk here); groups cost no measurable extra |
+| Chaos: 3 `raed`s, 60 jobs, `kill -9` / freeze past the lease / PostgreSQL restart | every promise held (seeds 3–7, 11–13, 21–22, 41–42); before two fixes: 4 copies of a group-of-2 job alive at once, and 2–4 jobs "failed" after succeeding 3 times |
+| Random histories against a model (`random_histories_match_a_simple_model`) | 300 on SQLite and 60 on PostgreSQL pass; all 4 planted bugs caught |
+| Same 66 jobs, same 4-core 3 GiB cgroup: GNU `parallel` vs. `raed --aware` | `parallel -j 4` 30.5 s, 0 lost; `-j 8` 20.5 s, 4 lost (13 OOM kills); `-j 8 --memfree 1300M` 21.7 s, 4 lost; `raed --aware` 22.7–24.8 s, 0 lost |
+| Submits, 8 clients (`scripts/load.sh`) | SQLite 565 → 1,594–2,861/s (median 10.3 → 1.5 ms); PostgreSQL 118–135 → 910–1,100/s |
+| 2,000 `true` jobs end to end, 8 workers | SQLite ~353 jobs/s; PostgreSQL 43 → 166–197 jobs/s |
 
 ## Honest limits
 
@@ -43,11 +48,38 @@ Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (
 - **`raed` claims only as many jobs as it has workers**, so "running" is true; the price is about 1 ms of idle per job per worker.
 - **The queue limit is soft**: submissions arriving at the same moment can each see room, so the queue can overshoot it by a few.
 - **Groups are configured per `raed`.** Every `raed` sharing a PostgreSQL queue must get the same `--group` limits; a `raed` that doesn't know a group leaves its jobs alone.
-- **Idle `raed`s look for work every 320 ms at most.** A job submitted to the same `raed` wakes it at once; one submitted through another `raed` sharing the queue, or a delayed job coming due, can start up to 320 ms late. (PostgreSQL `LISTEN`/`NOTIFY` would remove that; not built.)
+- **Idle `raed`s look for work every 320 ms at most.** A job submitted to the same `raed` wakes it at once; on PostgreSQL one submitted through another `raed` wakes it within a few milliseconds (`LISTEN`/`NOTIFY`, announced in 5 ms batches); a delayed job coming due can start up to 320 ms late.
+- **A frozen `raed` (not dead, just stopped past its lease) can't be told from a dead one.** Its jobs keep running while other `raed`s run them again, so a concurrency group can physically run over its limit until it wakes up. A killed `raed`'s jobs die with it (`PR_SET_PDEATHSIG`), but only the job's own process: programs a job starts itself can outlive it.
+- **A job whose runner keeps dying is failed after its attempts** ("lease … expired"), on purpose, so a job that crashes `raed` can't loop forever. A late success from a runner that lost the job still counts if nobody took the job over.
+- **SQLite's slowest 1 % of submits wait 30–96 ms**: SQLite's automatic checkpoint flushes to disk inside a commit, holding the queue's lock. Three background-checkpoint designs were tried and dropped (the log grew to 836 MiB, or one request stalled over 5 s, or no gain).
 - **Schedules are fixed intervals**, in UTC: no cron syntax, no time zones or daylight-saving rules.
 - **Admission predicts from the past.** A job that suddenly needs much more memory than any earlier run of its name can still be OOM-killed (then retried); the memory brake can't see it coming (without swap, pressure barely shows before the kill) and only stops new starts. Predictions live in memory: a restarted `raed` learns again. Jobs can't declare their needs yet.
 - **Without `--aware`, "4 workers" means 4 jobs**, whatever they need.
 - **A history write is retried once.** During a long outage of the history database, reports of jobs that finish are lost (the queue still records how each job ended).
+
+## How the promises are tested
+
+- **Chaos** (`examples/chaos.rs`): three real `raed`s share a PostgreSQL queue (2 s leases, a
+  group limited to 2) while 60 jobs run; at random moments one is killed with `kill -9` and
+  restarted, frozen past its lease, or the database is restarted. Each job logs its own start and
+  end, and a sampler counts live job processes from `/proc`. Afterwards: no accepted job lost,
+  every job in a final state, every `done` job really ran to its end, the group never over 2
+  (unless a `raed` was frozen), no job process left alive. It found two bugs: jobs that outlived
+  a killed `raed` (fixed with `PR_SET_PDEATHSIG`; `tests/orphans.rs`), and jobs that succeeded
+  three times on frozen runners but ended `failed` (a late success now counts if nobody took the
+  job over).
+- **Random histories** (`random_histories_match_a_simple_model` in `tests/durable.rs` and
+  `tests/pg_queue.rs`): random sequences of submit, claim, complete, cancel, crash and retry,
+  checked after every step against a small model of the rules. Planted bugs are caught within a
+  few seeds.
+- **Every fix has a test that fails without it**, checked by breaking the fix on purpose
+  (`orphans`, group locks, wake-ups, schedules' idempotency keys, late successes).
+
+```bash
+./scripts/postgres.sh up && cargo build --release
+JOB_SECS=3 cargo run --release --example chaos -- all 1     # modes: kill, freeze, db, all; a seed
+MODEL_SEEDS=300 cargo test --release --test durable random_histories
+```
 
 ## Layout
 
@@ -56,6 +88,7 @@ src/
   lib.rs           public API (everything important is re-exported here)
   main.rs          main demo: cargo run --release
   exec/            running jobs
+    admission.rs     resource-aware admission: learned needs, budget, memory brake
     job.rs           Job, Requirements, Priority, JobReport, Outcome
     pool.rs          WorkerPool: workers, bounded queue, memory budget
     scheduler.rs     Scheduler trait: Fifo, SkipAhead, PriorityAging (O(log n))
@@ -64,7 +97,7 @@ src/
     resources.rs     per-job CPU time and heap use (counting global allocator)
     stats.rs         throughput, P50/P95/P99
     metrics.rs       live counters, gauges, histograms (Prometheus format)
-    http.rs          tiny HTTP server for GET /metrics
+    http.rs          tiny HTTP server: a few threads, request deadline, 503 when busy
   memory/          allocators, all behind one trait
     allocator.rs     RawAllocator trait, system allocator
     arena.rs         mmap'd bump arena, per-worker scratch arena
@@ -80,11 +113,13 @@ src/
     mod.rs           HistoryStore trait, shared row types
     sqlite.rs        SQLite: a file, no server
     postgres.rs      PostgreSQL: a server, many concurrent writers
-    pg_pool.rs       PostgreSQL connection pool (used by the PostgreSQL store)
+    pg_pool.rs       PostgreSQL connection pool (used by the history store and the queue)
     queue.rs         JobQueue trait; durable queue in SQLite: claims, retries, crash recovery,
-                     cancellation
-    pg_queue.rs      durable queue in PostgreSQL: SKIP LOCKED, leases, fencing
-    runner.rs        feeds any JobQueue into the worker pool, renewing leases
+                     cancellation, groups, schedules
+    pg_queue.rs      durable queue in PostgreSQL: SKIP LOCKED, leases, fencing, advisory locks,
+                     LISTEN/NOTIFY
+    runner.rs        feeds any JobQueue into the worker pool: leases, admission, idle backoff,
+                     database outages
   sync/            concurrency building blocks
     mod.rs           CachePadded: one value per cache line
     ring.rs          RingQueue: lock-free bounded multi-producer, multi-consumer queue
@@ -92,12 +127,16 @@ src/
   ui.html          raed's web page (served at /, compiled in with include_str!)
   bin/raed.rs      the runtime daemon
   bin/hog.rs       misbehaving program used by tests and examples
-examples/          demos of one feature each
+examples/          demos of one feature each; chaos.rs (chaos harness), load.rs (load test),
+                   mixed_workload.rs (the workload for scripts/machine*.sh)
 benches/           benchmarks
 tests/             integration tests
 scripts/           delegated.sh: run inside a cgroup systemd delegates to you
                    monitoring.sh: start/stop Prometheus and Grafana in Docker
                    postgres.sh: start/stop a local PostgreSQL in Docker
+                   machine.sh, machine_compare.sh: raed on a small cgroup "machine", measured
+                   machine_parallel.sh: the same jobs with GNU parallel
+                   load.sh: load test (PERF=1: with a CPU profile)
 monitoring/        Prometheus config, Grafana data source and dashboard
 docs/LEARN.md      the concepts, with where each one lives in the code
 ```
@@ -235,7 +274,8 @@ Ctrl+C (or SIGTERM) stops it gracefully: running jobs finish, queued jobs stay f
 A job that holds up the shutdown can still be cancelled with `DELETE`.
 
 Several instances can share one queue through PostgreSQL; if one dies, the others take over its
-jobs once its leases expire:
+jobs once its leases expire, and a job submitted through one wakes the idle others at once
+(`LISTEN`/`NOTIFY`):
 
 ```bash
 ./scripts/postgres.sh up
@@ -282,6 +322,12 @@ cargo bench --bench global_alloc        # glibc under every allocation...
 cargo bench --bench global_alloc --features thread-cache-alloc   # ...vs. this crate's allocator
 
 cargo test --features thread-cache-alloc   # the whole suite on this crate's allocator
+
+./scripts/machine.sh 32 --aware         # 66 mixed jobs on a 4-core, 3 GiB cgroup; also: 4, 8
+./scripts/machine_parallel.sh 8         # the same jobs with GNU parallel -j 8
+./scripts/load.sh sqlite 8 250          # 8 clients x 250 submits (or postgres)
+./scripts/load.sh postgres 8 250 run    # the same jobs run end to end
+PERF=1 ./scripts/load.sh sqlite         # with a CPU profile of raed (perf from linux-tools)
 
 # every interleaving of small scenarios on the lock-free queue (loom)
 RUSTFLAGS="--cfg rae_loom" CARGO_TARGET_DIR=target/loom cargo test --release --test loom_ring
