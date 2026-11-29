@@ -686,3 +686,228 @@ fn a_late_success_counts_if_nobody_took_the_job_over() {
     assert!(!retrying.complete(c, None).unwrap(), "fenced off");
     assert_eq!(other.state_of(c).unwrap().unwrap().0, "running");
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Runner {
+    Live,
+    Frozen,
+}
+
+#[derive(Debug, Clone)]
+struct PgModelJob {
+    state: &'static str,
+    attempts: u32,
+    cancel_requested: bool,
+    owner: Option<Runner>,
+    /// The runner whose lease ran out last, while nothing has happened to
+    /// the job since (its "lease of ... expired" error still stands).
+    lost_by: Option<Runner>,
+}
+
+fn pg_queued_job() -> PgModelJob {
+    PgModelJob {
+        state: "queued",
+        attempts: 0,
+        cancel_requested: false,
+        owner: None,
+        lost_by: None,
+    }
+}
+
+/// Like the SQLite model test, on PostgreSQL, where a lost runner is one
+/// whose lease ran out (a "frozen" handle with a 40 ms lease) and can come
+/// back: its late success counts only if nobody took the job over.
+#[test]
+fn random_histories_match_a_simple_model() {
+    use runtime::memory::trace::SplitMix64;
+    use runtime::{CancelOutcome, RetryOutcome};
+    use std::collections::BTreeMap;
+    // 10 histories in the normal suite (each waits on leases: ~0.6 s);
+    // MODEL_SEEDS=60 passed, and caught both planted late-success bugs
+    // (~/rae/history/pg_model_mutants.sh).
+    let seeds: u64 = std::env::var("MODEL_SEEDS").map_or(10, |s| s.parse().unwrap());
+    for seed in 0..seeds {
+        let Some(s) = schema() else { return };
+        let mut rng = SplitMix64::new(seed);
+        let max_attempts = 1 + rng.below(3) as u32;
+        let url = database_url();
+        let live = PgQueue::connect(&url, &s.0, Duration::from_secs(30), max_attempts).unwrap();
+        let frozen = PgQueue::connect(&url, &s.0, Duration::from_millis(40), max_attempts).unwrap();
+        let handle = |r: Runner| if r == Runner::Live { &live } else { &frozen };
+        let mut model: BTreeMap<i64, PgModelJob> = BTreeMap::new();
+        let mut steps: Vec<String> = Vec::new();
+        let pick = |rng: &mut SplitMix64, model: &BTreeMap<i64, PgModelJob>| -> i64 {
+            if model.is_empty() || rng.below(10) == 0 {
+                return 999_999;
+            }
+            *model
+                .keys()
+                .nth(rng.below(model.len() as u64) as usize)
+                .unwrap()
+        };
+        for _ in 0..40 {
+            let op = rng.below(8);
+            let who = if rng.below(2) == 0 {
+                Runner::Live
+            } else {
+                Runner::Frozen
+            };
+            let step = match op {
+                0 | 1 => {
+                    let id = live.enqueue("job", &sh("true")).unwrap();
+                    model.insert(id, pg_queued_job());
+                    format!("submit -> {id}")
+                }
+                2 | 3 => {
+                    let k = 1 + rng.below(3) as usize;
+                    let got: Vec<i64> =
+                        handle(who).claim(k).unwrap().iter().map(|j| j.id).collect();
+                    let expected: Vec<i64> = model
+                        .iter()
+                        .filter(|(_, m)| m.state == "queued")
+                        .map(|(id, _)| *id)
+                        .take(k)
+                        .collect();
+                    assert_eq!(
+                        got,
+                        expected,
+                        "seed {seed}: claim {k}\n{}",
+                        steps.join("\n")
+                    );
+                    for id in &got {
+                        let m = model.get_mut(id).unwrap();
+                        m.state = "running";
+                        m.attempts += 1;
+                        m.owner = Some(who);
+                        m.lost_by = None;
+                    }
+                    format!("claim {k} as {who:?} -> {got:?}")
+                }
+                4 => {
+                    let id = pick(&mut rng, &model);
+                    let success = rng.below(2) == 0;
+                    let error = (!success).then_some("exited with code 1");
+                    let accepted = handle(who).complete(id, error).unwrap();
+                    let expected = match model.get_mut(&id) {
+                        Some(m) if m.owner == Some(who) => {
+                            m.owner = None;
+                            m.lost_by = None;
+                            m.state = if success {
+                                "done"
+                            } else if m.cancel_requested {
+                                "cancelled"
+                            } else if m.attempts >= max_attempts {
+                                "failed"
+                            } else {
+                                "queued"
+                            };
+                            true
+                        }
+                        // A late success from the runner that lost it, with
+                        // nobody having taken it over since.
+                        Some(m)
+                            if success
+                                && m.owner.is_none()
+                                && m.lost_by == Some(who)
+                                && matches!(m.state, "queued" | "failed")
+                                && !m.cancel_requested =>
+                        {
+                            m.state = "done";
+                            m.lost_by = None;
+                            true
+                        }
+                        _ => false,
+                    };
+                    assert_eq!(
+                        accepted,
+                        expected,
+                        "seed {seed}: complete {id} by {who:?} success={success}\n{}",
+                        steps.join("\n")
+                    );
+                    format!("complete {id} by {who:?} success={success} -> {accepted}")
+                }
+                5 => {
+                    let id = pick(&mut rng, &model);
+                    let outcome = live.cancel(id).unwrap();
+                    let expected = match model.get_mut(&id) {
+                        None => CancelOutcome::NotFound,
+                        Some(m) if m.state == "queued" => {
+                            m.state = "cancelled";
+                            m.cancel_requested = true;
+                            m.lost_by = None;
+                            CancelOutcome::Cancelled
+                        }
+                        Some(m) if m.state == "running" => {
+                            m.cancel_requested = true;
+                            CancelOutcome::Requested
+                        }
+                        Some(m) => CancelOutcome::AlreadyFinished(m.state.to_string()),
+                    };
+                    assert_eq!(
+                        outcome,
+                        expected,
+                        "seed {seed}: cancel {id}\n{}",
+                        steps.join("\n")
+                    );
+                    format!("cancel {id} -> {outcome:?}")
+                }
+                6 => {
+                    // Past the frozen runner's lease: its jobs are lost.
+                    std::thread::sleep(Duration::from_millis(60));
+                    let n = live.recover().unwrap();
+                    let mut expected = 0;
+                    for m in model
+                        .values_mut()
+                        .filter(|m| m.owner == Some(Runner::Frozen))
+                    {
+                        expected += 1;
+                        m.owner = None;
+                        m.lost_by = Some(Runner::Frozen);
+                        m.state = if m.cancel_requested {
+                            "cancelled"
+                        } else if m.attempts >= max_attempts {
+                            "failed"
+                        } else {
+                            "queued"
+                        };
+                    }
+                    assert_eq!(n, expected, "seed {seed}: recover\n{}", steps.join("\n"));
+                    format!("recover -> {n}")
+                }
+                _ => {
+                    let id = pick(&mut rng, &model);
+                    let outcome = live.retry(id).unwrap();
+                    match (model.get(&id).map(|m| m.state), &outcome) {
+                        (Some("failed" | "cancelled"), RetryOutcome::Queued(new)) => {
+                            model.insert(*new, pg_queued_job());
+                        }
+                        (Some(state), RetryOutcome::NotRetryable(s)) if s == state => {}
+                        (None, RetryOutcome::NotFound) => {}
+                        (state, got) => panic!(
+                            "seed {seed}: retry {id} of a {state:?} job gave {got:?}\n{}",
+                            steps.join("\n")
+                        ),
+                    }
+                    format!("retry {id} -> {outcome:?}")
+                }
+            };
+            steps.push(step);
+            let real: Vec<(i64, String, u32)> = live
+                .list(&Default::default())
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.id, e.state, e.attempts))
+                .collect();
+            let expected: Vec<(i64, String, u32)> = model
+                .iter()
+                .map(|(id, m)| (*id, m.state.to_string(), m.attempts))
+                .collect();
+            assert_eq!(
+                real,
+                expected,
+                "seed {seed} (max_attempts {max_attempts})\n{}",
+                steps.join("\n")
+            );
+        }
+    }
+}
