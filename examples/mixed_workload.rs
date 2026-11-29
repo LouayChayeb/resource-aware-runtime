@@ -94,6 +94,16 @@ fn main() {
         jobs.swap(i, rng.below(i as u64 + 1) as usize);
     }
 
+    // --print: the same jobs as shell command lines, one per line, in the
+    // same order, for another tool (scripts/machine_parallel.sh feeds them
+    // to GNU parallel).
+    if std::env::args().any(|a| a == "--print") {
+        for (_, args) in &jobs {
+            println!("{} {}", hog.display(), args.join(" "));
+        }
+        return;
+    }
+
     let start = Instant::now();
     for (name, args) in &jobs {
         let body = serde_json::json!({
