@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::admission::{Admission as ResourceAdmission, Budget, CgroupGauge};
+use crate::exec::job::JobReport;
 use crate::exec::job::Priority;
 use crate::exec::pool::{MetricsHandle, WorkerPool};
 use crate::isolation::cgroup::CgroupLimits;
@@ -43,7 +44,7 @@ use crate::store::queue::{
 };
 use crate::store::runner::{RunnerStats, ServeOptions, Wake, serve_queue_with};
 use crate::store::sqlite::SqliteStore;
-use crate::store::{HistoryStore, StoreResult};
+use crate::store::{HistoryStore, RunId, StoreResult};
 
 /// Where the queue and the history live.
 #[derive(Debug, Clone)]
@@ -263,8 +264,42 @@ pub struct Service {
     janitor: Option<JoinHandle<()>>,
     scheduler: Option<JoinHandle<()>>,
     listener: Option<JoinHandle<()>>,
+    history_writer: Option<JoinHandle<()>>,
     /// Wakes the idle runner: a job was accepted, or it's time to stop.
     wake: Arc<Wake>,
+}
+
+/// Most reports saved in one write.
+const HISTORY_BATCH: usize = 500;
+
+/// Saves job reports until the runner is gone: waits for one, takes every
+/// other report already waiting (up to `HISTORY_BATCH`), saves them in one
+/// write. Under load that is many jobs per write instead of one.
+fn write_history(
+    history: Box<dyn HistoryStore>,
+    run: RunId,
+    reports: std::sync::mpsc::Receiver<JobReport>,
+) {
+    while let Ok(first) = reports.recv() {
+        let mut batch = vec![first];
+        while batch.len() < HISTORY_BATCH {
+            match reports.try_recv() {
+                Ok(r) => batch.push(r),
+                Err(_) => break,
+            }
+        }
+        // Twice: the first write after a database restart hits the dead
+        // connection, which the pool then replaces.
+        if let Err(e) = history
+            .record(run, &batch)
+            .or_else(|_| history.record(run, &batch))
+        {
+            eprintln!(
+                "raed: could not save {} job reports to history: {e}",
+                batch.len()
+            );
+        }
+    }
 }
 
 /// Deletes old finished jobs now and then until `stop` is set: every half
@@ -329,6 +364,14 @@ impl Service {
             Backend::Sqlite { .. } => None,
         };
 
+        // The runner hands finished jobs' reports to this thread instead of
+        // writing them itself: a write took several round trips per job,
+        // and every other finished job waited meanwhile.
+        let (to_history, reports) = std::sync::mpsc::channel::<JobReport>();
+        let history_writer = thread::Builder::new()
+            .name("history".into())
+            .spawn(move || write_history(history, run, reports))?;
+
         let runner = {
             let (queue, stop, wake) = (Arc::clone(&queue), Arc::clone(&stop), Arc::clone(&wake));
             // Claim only as many jobs as there are workers, so every claimed
@@ -359,16 +402,9 @@ impl Service {
                         &mut pool,
                         &|| stop.load(Ordering::SeqCst),
                         &mut |report| {
-                            // Twice: the first write after a database restart
-                            // hits the dead connection, which the pool then
-                            // replaces.
-                            let one = std::slice::from_ref(report);
-                            if let Err(e) = history
-                                .record(run, one)
-                                .or_else(|_| history.record(run, one))
-                            {
-                                eprintln!("raed: could not save job {} to history: {e}", report.id);
-                            }
+                            // Only if the writer died (it can't, short of a
+                            // panic) would this fail; the report is then lost.
+                            let _ = to_history.send(report.clone());
                         },
                         options,
                     );
@@ -436,6 +472,7 @@ impl Service {
             janitor,
             scheduler: Some(scheduler),
             listener,
+            history_writer: Some(history_writer),
             wake,
         })
     }
@@ -466,6 +503,11 @@ impl Service {
         }
         if let Some(listener) = self.listener.take() {
             listener.join().map_err(|_| "listener thread panicked")?;
+        }
+        // The runner is gone, so its sender too: the writer saves what is
+        // left and ends.
+        if let Some(writer) = self.history_writer.take() {
+            writer.join().map_err(|_| "history thread panicked")?;
         }
         self.http.take(); // stops the HTTP server
         Ok(stats)

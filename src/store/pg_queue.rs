@@ -29,12 +29,13 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use postgres::types::Type;
 use postgres::{Client, NoTls};
 
 use super::StoreResult;
 use super::pg_pool::{PgPool, PooledClient};
 use super::queue::{
-    Backoff, CancelOutcome, Candidate, ClaimedJob, EnqueueOptions, Enqueued, GroupLimits,
+    Backoff, CancelOutcome, Candidate, ClaimedJob, EnqueueOptions, Enqueued, Finished, GroupLimits,
     JobOutput, JobQueue, LATEST_DUE, ListFilter, ProcessSpec, QueueEntry, RETRYABLE, RetryOutcome,
     SCHEDULE_COLUMNS, Schedule, Waiting, candidate_window, dependency_failed_sql, group_deps, pick,
     priority_from_i64, room,
@@ -388,7 +389,9 @@ impl PgQueue {
         // isn't `done`. Jobs of any group are left for a runner that knows
         // it.
         let rows = if self.groups.is_empty() && fits.is_none() {
-            client.query(
+            // Typed: the parameter types are sent with the statement, so
+            // the client skips its separate "prepare" round trip.
+            client.query_typed(
                 &format!(
                     "WITH dependency_failed AS ({} RETURNING id)
                      UPDATE queue_jobs
@@ -407,7 +410,11 @@ impl PgQueue {
                             cg_memory_max, cg_cpu_percent, cg_max_pids, attempts",
                     dependency_failed_sql("queue_jobs")
                 ),
-                &[&self.runner, &self.lease.as_secs_f64(), &(limit as i64)],
+                &[
+                    (&self.runner, Type::TEXT),
+                    (&self.lease.as_secs_f64(), Type::FLOAT8),
+                    (&(limit as i64), Type::INT8),
+                ],
             )?
         } else {
             // A job waiting for one that failed or was cancelled can never
@@ -530,6 +537,74 @@ impl PgQueue {
             .client()?
             .query_one("SELECT pg_backend_pid()", &[])?
             .get(0))
+    }
+
+    /// `complete_with` on `c`: a connection, or a transaction of many.
+    fn complete_on<C: postgres::GenericClient>(
+        &self,
+        c: &mut C,
+        id: i64,
+        error: Option<&str>,
+        output: Option<&JobOutput>,
+    ) -> StoreResult<bool> {
+        let o = output;
+        // Typed, so one round trip (see the claim).
+        let changed = c.execute_typed(
+            "UPDATE queue_jobs
+                SET stdout = CASE WHEN $7 THEN $8 ELSE stdout END,
+                    stderr = CASE WHEN $7 THEN $9 ELSE stderr END,
+                    ran_ms = CASE WHEN $7 THEN $10 ELSE ran_ms END,
+                    cpu_ms = CASE WHEN $7 THEN $11 ELSE cpu_ms END,
+                    max_rss_bytes = CASE WHEN $7 THEN $12 ELSE max_rss_bytes END,
+                    runner = NULL, lease_until = NULL, last_error = $3,
+                    run_after = CASE
+                        WHEN $3::TEXT IS NOT NULL AND NOT cancel_requested AND attempts < $4
+                        THEN now() + (
+                            LEAST($5::bigint << LEAST(attempts - 1, 20), $6::bigint) / 2
+                            + (id * 7919 + attempts * 104729)
+                              % (LEAST($5::bigint << LEAST(attempts - 1, 20), $6::bigint) / 2 + 1)
+                        )::float8 * interval '1 millisecond'
+                        ELSE run_after END,
+                    state = CASE WHEN $3::TEXT IS NULL THEN 'done'
+                                 WHEN cancel_requested THEN 'cancelled'
+                                 WHEN attempts >= $4 THEN 'failed'
+                                 ELSE 'queued' END
+              WHERE id = $1 AND state = 'running' AND runner = $2",
+            &[
+                (&id, Type::INT8),
+                (&self.runner, Type::TEXT),
+                (&error, Type::TEXT),
+                (&(self.max_attempts as i32), Type::INT4),
+                (&(self.backoff.base.as_millis() as i64), Type::INT8),
+                (&(self.backoff.cap.as_millis() as i64), Type::INT8),
+                (&o.is_some(), Type::BOOL),
+                (&o.map(|o| o.stdout.as_str()), Type::TEXT),
+                (&o.map(|o| o.stderr.as_str()), Type::TEXT),
+                (&o.map(|o| o.ran_ms), Type::INT8),
+                (&o.map(|o| o.cpu_ms), Type::INT8),
+                (&o.map(|o| o.max_rss_bytes), Type::INT8),
+            ],
+        )?;
+        if changed == 1 || error.is_some() {
+            return Ok(changed == 1);
+        }
+        // A late success. This runner lost the job (its lease ran out while
+        // it was slow or frozen) but the job did succeed. Fencing must stop
+        // it overwriting a new owner's result, so this is accepted only if
+        // nobody has claimed the job since it was taken from this runner:
+        // it is still waiting (or was failed for running out of attempts)
+        // and its last error names this runner. Rejecting it there would
+        // throw away work that is done, run the job again, and could end a
+        // job that succeeded three times as "failed" (found by chaos.rs).
+        let late = c.execute(
+            "UPDATE queue_jobs
+                SET state = 'done', last_error = NULL, run_after = NULL
+              WHERE id = $1 AND runner IS NULL AND state IN ('queued', 'failed')
+                AND NOT cancel_requested
+                AND last_error = 'lease of ' || $2 || ' expired'",
+            &[&id, &self.runner],
+        )?;
+        Ok(late == 1)
     }
 
     /// A connection from the pool (see `pool`). The runner identity stays
@@ -657,51 +732,34 @@ impl JobQueue for PgQueue {
     /// A retried job waits as described in `Backoff`, measured on the
     /// database's clock like every other time in this queue.
     fn complete(&self, id: i64, error: Option<&str>) -> StoreResult<bool> {
-        let changed = self.client()?.execute(
-            "UPDATE queue_jobs
-                SET runner = NULL, lease_until = NULL, last_error = $3,
-                    run_after = CASE
-                        WHEN $3::TEXT IS NOT NULL AND NOT cancel_requested AND attempts < $4
-                        THEN now() + (
-                            LEAST($5::bigint << LEAST(attempts - 1, 20), $6::bigint) / 2
-                            + (id * 7919 + attempts * 104729)
-                              % (LEAST($5::bigint << LEAST(attempts - 1, 20), $6::bigint) / 2 + 1)
-                        )::float8 * interval '1 millisecond'
-                        ELSE run_after END,
-                    state = CASE WHEN $3::TEXT IS NULL THEN 'done'
-                                 WHEN cancel_requested THEN 'cancelled'
-                                 WHEN attempts >= $4 THEN 'failed'
-                                 ELSE 'queued' END
-              WHERE id = $1 AND state = 'running' AND runner = $2",
-            &[
-                &id,
-                &self.runner,
-                &error,
-                &(self.max_attempts as i32),
-                &(self.backoff.base.as_millis() as i64),
-                &(self.backoff.cap.as_millis() as i64),
-            ],
-        )?;
-        if changed == 1 || error.is_some() {
-            return Ok(changed == 1);
-        }
-        // A late success. This runner lost the job (its lease ran out while
-        // it was slow or frozen) but the job did succeed. Fencing must stop
-        // it overwriting a new owner's result, so this is accepted only if
-        // nobody has claimed the job since it was taken from this runner:
-        // it is still waiting (or was failed for running out of attempts)
-        // and its last error names this runner. Rejecting it there would
-        // throw away work that is done, run the job again, and could end a
-        // job that succeeded three times as "failed" (found by chaos.rs).
-        let late = self.client()?.execute(
-            "UPDATE queue_jobs
-                SET state = 'done', last_error = NULL, run_after = NULL
-              WHERE id = $1 AND runner IS NULL AND state IN ('queued', 'failed')
-                AND NOT cancel_requested
-                AND last_error = 'lease of ' || $2 || ' expired'",
-            &[&id, &self.runner],
-        )?;
-        Ok(late == 1)
+        self.complete_with(id, error, None)
+    }
+
+    /// The output and the end in one statement: one round trip per
+    /// finished job instead of two (the runner saves jobs one after
+    /// another, at ~3 ms per round trip here).
+    fn complete_with(
+        &self,
+        id: i64,
+        error: Option<&str>,
+        output: Option<&JobOutput>,
+    ) -> StoreResult<bool> {
+        let mut client = self.client()?;
+        self.complete_on(&mut *client, id, error, output)
+    }
+
+    /// All in one transaction: one commit, so one wait for the disk, for
+    /// every job that ended together (each commit waits ~5 ms here; the
+    /// runner used to pay that once per job).
+    fn complete_many(&self, finished: &[Finished<'_>]) -> StoreResult<Vec<bool>> {
+        let mut client = self.client()?;
+        let mut tx = client.transaction()?;
+        let accepted = finished
+            .iter()
+            .map(|f| self.complete_on(&mut tx, f.id, f.error, f.output))
+            .collect::<StoreResult<Vec<bool>>>()?;
+        tx.commit()?;
+        Ok(accepted)
     }
 
     /// Puts back every job whose lease has run out.

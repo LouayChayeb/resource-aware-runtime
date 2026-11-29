@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::StoreResult;
-use super::queue::{JobOutput, JobQueue};
+use super::queue::{Finished, JobOutput, JobQueue};
 use crate::exec::admission::{Admission, Needs};
 use crate::exec::job::{JobId, JobReport, Outcome, Requirements};
 use crate::exec::pool::WorkerPool;
@@ -401,12 +401,23 @@ impl Runner<'_> {
     /// values are written again, fenced the same way.
     fn save_finished(&mut self) -> StoreResult<bool> {
         let any = !self.unsaved.is_empty();
-        while let Some(f) = self.unsaved.first() {
-            if let Some(output) = &f.output {
-                self.queue.record_output(f.queue_id, output)?;
-            }
-            let accepted = self.queue.complete(f.queue_id, f.error.as_deref())?;
-            let f = self.unsaved.remove(0);
+        if !any {
+            return Ok(false);
+        }
+        // All of them in one go: on PostgreSQL one transaction, so one wait
+        // for the disk instead of one per job. If it fails, all stay unsaved
+        // and the next turn tries again.
+        let finished: Vec<Finished> = self
+            .unsaved
+            .iter()
+            .map(|f| Finished {
+                id: f.queue_id,
+                error: f.error.as_deref(),
+                output: f.output.as_ref(),
+            })
+            .collect();
+        let results = self.queue.complete_many(&finished)?;
+        for (f, accepted) in std::mem::take(&mut self.unsaved).into_iter().zip(results) {
             if !accepted {
                 self.stats.rejected += 1;
             } else if f.cancelled {

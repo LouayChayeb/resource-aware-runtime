@@ -178,6 +178,28 @@ pub trait JobQueue: Send + Sync {
     /// still owns the job may (the same fencing as `complete`): `false` if it
     /// was taken over meanwhile.
     fn record_output(&self, id: i64, output: &JobOutput) -> StoreResult<bool>;
+    /// `complete_with` for several finished jobs, in order; one result per
+    /// job. Backends where each commit waits for the disk save them in one
+    /// transaction, so they share one wait.
+    fn complete_many(&self, finished: &[Finished<'_>]) -> StoreResult<Vec<bool>> {
+        finished
+            .iter()
+            .map(|f| self.complete_with(f.id, f.error, f.output))
+            .collect()
+    }
+    /// `record_output` (if `output` is given) then `complete`, as one step
+    /// where a backend can do it in one round trip.
+    fn complete_with(
+        &self,
+        id: i64,
+        error: Option<&str>,
+        output: Option<&JobOutput>,
+    ) -> StoreResult<bool> {
+        if let Some(output) = output {
+            self.record_output(id, output)?;
+        }
+        self.complete(id, error)
+    }
     /// What the job's last finished attempt printed and used; `None` if no
     /// attempt has finished yet (or there is no such job).
     fn output(&self, id: i64) -> StoreResult<Option<JobOutput>>;
@@ -207,6 +229,15 @@ pub trait JobQueue: Send + Sync {
     /// Records that the run due at `due_ms` was queued. `false` if another
     /// runner already recorded it (or a later one).
     fn advance_schedule(&self, id: i64, due_ms: i64) -> StoreResult<bool>;
+}
+
+/// One finished attempt for `JobQueue::complete_many`.
+#[derive(Debug, Clone, Copy)]
+pub struct Finished<'a> {
+    pub id: i64,
+    /// `None`: it succeeded.
+    pub error: Option<&'a str>,
+    pub output: Option<&'a JobOutput>,
 }
 
 /// A recurring job: see `JobQueue::add_schedule`.

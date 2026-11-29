@@ -282,7 +282,10 @@ fn a_delayed_job_is_not_claimed_before_its_time() {
 fn a_failed_job_waits_before_its_retry() {
     use runtime::Backoff;
     let Some(s) = schema() else { return };
-    let backoff = Backoff::exponential(Duration::from_millis(300));
+    // A first wait of 2.5..=5 s: a slow machine can't cross it by accident
+    // (with 150..=300 ms, a loaded full-suite run once claimed the job
+    // "before its time" because that much time had really passed).
+    let backoff = Backoff::exponential(Duration::from_secs(5));
     let q = queue(&s, Duration::from_secs(30)).with_backoff(backoff);
     let id = q.enqueue("flaky", &sh("exit 1")).unwrap();
     q.claim(1).unwrap();
@@ -291,7 +294,17 @@ fn a_failed_job_waits_before_its_retry() {
     assert_eq!(entry.state, "queued");
     assert!(entry.run_after_ms.is_some());
     assert!(q.claim(1).unwrap().is_empty(), "claimed before its time");
-    thread::sleep(Duration::from_millis(400)); // the first wait is 150..=300 ms
+    // Let the time pass without waiting for it: move the start time back.
+    let mut admin = postgres::Client::connect(&database_url(), postgres::NoTls).unwrap();
+    admin
+        .execute(
+            &format!(
+                "UPDATE {}.queue_jobs SET run_after = now() - interval '1 second' WHERE id = $1",
+                s.0
+            ),
+            &[&id],
+        )
+        .unwrap();
     let again = q.claim(1).unwrap();
     assert_eq!((again[0].id, again[0].attempt), (id, 2));
 }
