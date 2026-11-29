@@ -529,7 +529,26 @@ impl JobQueue for PgQueue {
                 &(self.backoff.cap.as_millis() as i64),
             ],
         )?;
-        Ok(changed == 1)
+        if changed == 1 || error.is_some() {
+            return Ok(changed == 1);
+        }
+        // A late success. This runner lost the job (its lease ran out while
+        // it was slow or frozen) but the job did succeed. Fencing must stop
+        // it overwriting a new owner's result, so this is accepted only if
+        // nobody has claimed the job since it was taken from this runner:
+        // it is still waiting (or was failed for running out of attempts)
+        // and its last error names this runner. Rejecting it there would
+        // throw away work that is done, run the job again, and could end a
+        // job that succeeded three times as "failed" (found by chaos.rs).
+        let late = self.client()?.execute(
+            "UPDATE queue_jobs
+                SET state = 'done', last_error = NULL, run_after = NULL
+              WHERE id = $1 AND runner IS NULL AND state IN ('queued', 'failed')
+                AND NOT cancel_requested
+                AND last_error = 'lease of ' || $2 || ' expired'",
+            &[&id, &self.runner],
+        )?;
+        Ok(late == 1)
     }
 
     /// Puts back every job whose lease has run out.

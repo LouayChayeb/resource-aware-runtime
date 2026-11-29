@@ -378,7 +378,31 @@ fn main() {
         broken.push(format!("{orphans} job processes outlived the raeds"));
     }
     if let Ok(mut c) = postgres::Client::connect(&database_url(), postgres::NoTls) {
-        let _ = c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"));
+        // KEEP=1: show every attempt of the jobs that didn't end done (from
+        // the history: which raed run made it and how it ended), and keep
+        // the schema for a closer look.
+        if std::env::var("KEEP").is_ok_and(|v| v == "1") {
+            for j in jobs.iter().filter(|j| j.state != "done") {
+                let rows = c
+                    .query(
+                        &format!(
+                            "SELECT run_id, name, outcome, ran_us / 1000 FROM {schema}.jobs
+                              WHERE name LIKE $1 ORDER BY name"
+                        ),
+                        &[&format!("{} (attempt %", j.name)],
+                    )
+                    .unwrap_or_default();
+                println!("  history of {} ({} attempts):", j.name, j.attempts);
+                for r in rows {
+                    let (run, name, outcome, ms): (i64, String, String, i64) =
+                        (r.get(0), r.get(1), r.get(2), r.get(3));
+                    println!("    run {run}: {name}: {outcome} after {ms} ms");
+                }
+            }
+            println!("schema kept: {schema}");
+        } else {
+            let _ = c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"));
+        }
     }
     if broken.is_empty() {
         println!("RESULT: every promise held");

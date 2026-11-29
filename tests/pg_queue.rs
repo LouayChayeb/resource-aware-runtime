@@ -633,3 +633,56 @@ fn claim_fitting_takes_only_accepted_jobs() {
     assert!(waited_ok, "waiting times are plausible");
     assert_eq!(q.queued().unwrap(), 2);
 }
+
+#[test]
+fn a_late_success_counts_if_nobody_took_the_job_over() {
+    let Some(s) = schema() else { return };
+    let url = database_url();
+    let lease = Duration::from_millis(300);
+    // max_attempts 1 (for both, as raeds sharing a queue share settings):
+    // one lost lease ends the job as failed.
+    let slow = PgQueue::connect(&url, &s.0, lease, 1).unwrap();
+    let other = PgQueue::connect(&url, &s.0, Duration::from_secs(30), 1).unwrap();
+
+    // 1. Lost its lease, nobody claimed the job since: its success counts,
+    //    even though recovery had already marked the job failed.
+    let a = slow.enqueue("frozen once", &sh("true")).unwrap();
+    slow.claim(1).unwrap();
+    thread::sleep(Duration::from_millis(450));
+    assert_eq!(other.recover().unwrap(), 1);
+    assert_eq!(other.state_of(a).unwrap().unwrap().0, "failed");
+    assert!(
+        slow.complete(a, None).unwrap(),
+        "the work is done: accept it"
+    );
+    assert_eq!(other.state_of(a).unwrap().unwrap().0, "done");
+
+    // 2. A late failure is not accepted: the job stays as recovery left it.
+    let b = slow.enqueue("fails late", &sh("true")).unwrap();
+    slow.claim(1).unwrap();
+    thread::sleep(Duration::from_millis(450));
+    other.recover().unwrap();
+    assert!(!slow.complete(b, Some("exited with code 1")).unwrap());
+    assert_eq!(other.state_of(b).unwrap().unwrap().0, "failed");
+    assert!(
+        other
+            .state_of(b)
+            .unwrap()
+            .unwrap()
+            .2
+            .unwrap()
+            .contains("expired")
+    );
+
+    // 3. Another runner claimed it since: fencing holds, the late success
+    //    is refused and the new owner's result stands.
+    let retrying = PgQueue::connect(&url, &s.0, lease, 3).unwrap();
+    let takes_over = queue(&s, Duration::from_secs(30)); // 3 attempts
+    let c = retrying.enqueue("taken over", &sh("true")).unwrap();
+    retrying.claim(1).unwrap();
+    thread::sleep(Duration::from_millis(450));
+    takes_over.recover().unwrap();
+    assert_eq!(takes_over.claim(5).unwrap()[0].id, c);
+    assert!(!retrying.complete(c, None).unwrap(), "fenced off");
+    assert_eq!(other.state_of(c).unwrap().unwrap().0, "running");
+}
