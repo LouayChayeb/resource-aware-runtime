@@ -1179,3 +1179,198 @@ fn claim_fitting_offers_jobs_in_order_and_takes_only_accepted_ones() {
         "queued"
     );
 }
+
+/// What should be true of one job, by the rules of the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Live,
+    Dead,
+}
+
+#[derive(Debug, Clone)]
+struct ModelJob {
+    state: &'static str,
+    attempts: u32,
+    cancel_requested: bool,
+    owner: Option<Owner>,
+}
+
+fn queued_job() -> ModelJob {
+    ModelJob {
+        state: "queued",
+        attempts: 0,
+        cancel_requested: false,
+        owner: None,
+    }
+}
+
+/// Random histories of submits, claims (by this process or by a dead one),
+/// completions, cancels, crashes with recovery and retries, each checked
+/// step by step against a tiny model of the rules. A failure prints the
+/// seed and the steps up to it.
+#[test]
+fn random_histories_match_a_simple_model() {
+    use runtime::memory::trace::SplitMix64;
+    use runtime::{CancelOutcome, RetryOutcome};
+    use std::collections::BTreeMap;
+    let dead = dead_pid();
+    let me = std::process::id() as i64;
+    // 60 histories in the normal suite (a few seconds); MODEL_SEEDS=300 or
+    // more for a deeper look. Both planted bugs tried so far were caught by
+    // seed 2 (~/rae/history/model_mutants.sh).
+    let seeds: u64 = std::env::var("MODEL_SEEDS").map_or(60, |s| s.parse().unwrap());
+    for seed in 0..seeds {
+        let mut rng = SplitMix64::new(seed);
+        let max_attempts = 1 + rng.below(3) as u32;
+        let q = DurableQueue::open(temp_queue(&format!("model-{seed}")), max_attempts).unwrap();
+        let mut model: BTreeMap<i64, ModelJob> = BTreeMap::new();
+        let mut steps: Vec<String> = Vec::new();
+        // A known job, or now and then one that doesn't exist.
+        let pick = |rng: &mut SplitMix64, model: &BTreeMap<i64, ModelJob>| -> i64 {
+            if model.is_empty() || rng.below(10) == 0 {
+                return 9_999;
+            }
+            *model
+                .keys()
+                .nth(rng.below(model.len() as u64) as usize)
+                .unwrap()
+        };
+        for _ in 0..40 {
+            let op = rng.below(8);
+            let step = match op {
+                0 | 1 => {
+                    let id = q.enqueue("job", &sh("true")).unwrap();
+                    model.insert(id, queued_job());
+                    format!("submit -> {id}")
+                }
+                2 | 3 => {
+                    let owner = if op == 2 { Owner::Live } else { Owner::Dead };
+                    let k = 1 + rng.below(3) as usize;
+                    let pid = if owner == Owner::Live { me } else { dead };
+                    let got: Vec<i64> = q.claim_for(k, pid).unwrap().iter().map(|j| j.id).collect();
+                    // Oldest queued first (same priority, no delays).
+                    let expected: Vec<i64> = model
+                        .iter()
+                        .filter(|(_, m)| m.state == "queued")
+                        .map(|(id, _)| *id)
+                        .take(k)
+                        .collect();
+                    assert_eq!(
+                        got,
+                        expected,
+                        "seed {seed}: claim {k}\n{}",
+                        steps.join("\n")
+                    );
+                    for id in &got {
+                        let m = model.get_mut(id).unwrap();
+                        m.state = "running";
+                        m.attempts += 1;
+                        m.owner = Some(owner);
+                    }
+                    format!("claim {k} as {owner:?} -> {got:?}")
+                }
+                4 => {
+                    let id = pick(&mut rng, &model);
+                    let success = rng.below(2) == 0;
+                    let error = (!success).then_some("exited with code 1");
+                    let accepted = q.complete(id, error).unwrap();
+                    let expected = model.get(&id).is_some_and(|m| m.owner == Some(Owner::Live));
+                    assert_eq!(
+                        accepted,
+                        expected,
+                        "seed {seed}: complete {id} (only the live owner may)\n{}",
+                        steps.join("\n")
+                    );
+                    if accepted {
+                        let m = model.get_mut(&id).unwrap();
+                        m.owner = None;
+                        m.state = if success {
+                            "done"
+                        } else if m.cancel_requested {
+                            "cancelled"
+                        } else if m.attempts >= max_attempts {
+                            "failed"
+                        } else {
+                            "queued"
+                        };
+                    }
+                    format!("complete {id} success={success} -> {accepted}")
+                }
+                5 => {
+                    let id = pick(&mut rng, &model);
+                    let outcome = q.cancel(id).unwrap();
+                    let expected = match model.get_mut(&id) {
+                        None => CancelOutcome::NotFound,
+                        Some(m) if m.state == "queued" => {
+                            m.state = "cancelled";
+                            m.cancel_requested = true;
+                            CancelOutcome::Cancelled
+                        }
+                        Some(m) if m.state == "running" => {
+                            m.cancel_requested = true;
+                            CancelOutcome::Requested
+                        }
+                        Some(m) => CancelOutcome::AlreadyFinished(m.state.to_string()),
+                    };
+                    assert_eq!(
+                        outcome,
+                        expected,
+                        "seed {seed}: cancel {id}\n{}",
+                        steps.join("\n")
+                    );
+                    format!("cancel {id} -> {outcome:?}")
+                }
+                6 => {
+                    let n = q.recover().unwrap();
+                    let mut expected = 0;
+                    for m in model.values_mut().filter(|m| m.owner == Some(Owner::Dead)) {
+                        expected += 1;
+                        m.owner = None;
+                        m.state = if m.cancel_requested {
+                            "cancelled"
+                        } else if m.attempts >= max_attempts {
+                            "failed"
+                        } else {
+                            "queued"
+                        };
+                    }
+                    assert_eq!(n, expected, "seed {seed}: recover\n{}", steps.join("\n"));
+                    format!("recover -> {n}")
+                }
+                _ => {
+                    let id = pick(&mut rng, &model);
+                    let outcome = q.retry(id).unwrap();
+                    match (model.get(&id).map(|m| m.state), &outcome) {
+                        (Some("failed" | "cancelled"), RetryOutcome::Queued(new)) => {
+                            model.insert(*new, queued_job());
+                        }
+                        (Some(state), RetryOutcome::NotRetryable(s)) if s == state => {}
+                        (None, RetryOutcome::NotFound) => {}
+                        (state, got) => panic!(
+                            "seed {seed}: retry {id} of a {state:?} job gave {got:?}\n{}",
+                            steps.join("\n")
+                        ),
+                    }
+                    format!("retry {id} -> {outcome:?}")
+                }
+            };
+            steps.push(step);
+            // Every job, every step: state and attempts as the model says.
+            let real: Vec<(i64, String, u32)> = JobQueue::list(&q, &Default::default())
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.id, e.state, e.attempts))
+                .collect();
+            let expected: Vec<(i64, String, u32)> = model
+                .iter()
+                .map(|(id, m)| (*id, m.state.to_string(), m.attempts))
+                .collect();
+            assert_eq!(
+                real,
+                expected,
+                "seed {seed} (max_attempts {max_attempts})\n{}",
+                steps.join("\n")
+            );
+        }
+    }
+}
