@@ -27,12 +27,12 @@
 //!   so two claims can't wait for each other), counts again, and admits only
 //!   what fits; the other runner counts after this claim commits.
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use postgres::{Client, NoTls};
 
 use super::StoreResult;
+use super::pg_pool::{PgPool, PooledClient};
 use super::queue::{
     Backoff, CancelOutcome, Candidate, ClaimedJob, EnqueueOptions, Enqueued, GroupLimits,
     JobOutput, JobQueue, LATEST_DUE, ListFilter, ProcessSpec, QueueEntry, RETRYABLE, RetryOutcome,
@@ -125,6 +125,101 @@ const MIGRATIONS: &[&str] = &[
     );",
 ];
 
+/// Connections per queue handle.
+const POOL_SIZE: usize = 8;
+
+/// How long the announcer lets new jobs gather before one NOTIFY.
+const ANNOUNCE_AFTER: Duration = Duration::from_millis(5);
+
+/// Announces new jobs on the schema's channel (see `PgQueue::listen`),
+/// outside the jobs' own transactions and one NOTIFY for many jobs.
+///
+/// Why not NOTIFY inside each job's insert: PostgreSQL commits notifying
+/// transactions one at a time, and each such commit then waits for its own
+/// disk flush instead of sharing one with others. Measured with 8 clients:
+/// 239-251 submits/s with NOTIFY in the insert, 1,135-1,165 without.
+/// Here a submit only sets a flag after its job is committed; this thread
+/// waits for the flag, lets 5 ms of submits gather, and sends one NOTIFY.
+struct Announcer {
+    shared: std::sync::Arc<(std::sync::Mutex<Announce>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Announce {
+    pending: bool,
+    stop: bool,
+}
+
+impl Announcer {
+    fn start(url: &str, schema: &str) -> StoreResult<Announcer> {
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(Announce::default()),
+            std::sync::Condvar::new(),
+        ));
+        let (url, channel) = (url.to_string(), channel_for(schema));
+        let thread = {
+            let shared = std::sync::Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("announce".into())
+                .spawn(move || {
+                    // Opened at once, so no announcement waits for a
+                    // connection (a loaded machine made a first connect
+                    // slow enough to fail the cross-raed wake test); dropped
+                    // after an error and reopened when next needed.
+                    let mut client: Option<Client> = Client::connect(&url, NoTls).ok();
+                    let (lock, cv) = &*shared;
+                    loop {
+                        {
+                            let mut state = cv
+                                .wait_while(lock.lock().unwrap(), |s| !s.pending && !s.stop)
+                                .unwrap();
+                            if state.stop {
+                                return;
+                            }
+                            state.pending = false;
+                        }
+                        // Let the other submits of this moment come in too.
+                        std::thread::sleep(ANNOUNCE_AFTER);
+                        lock.lock().unwrap().pending = false;
+                        if client.as_ref().is_none_or(Client::is_closed) {
+                            client = Client::connect(&url, NoTls).ok();
+                        }
+                        if let Some(c) = client.as_mut()
+                            && c.execute("SELECT pg_notify($1, '')", &[&channel]).is_err()
+                        {
+                            // Lost: listeners still look on their own
+                            // within 320 ms. Reconnect next time.
+                            client = None;
+                        }
+                    }
+                })?
+        };
+        Ok(Announcer {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// A job was committed: announce it soon.
+    fn new_job(&self) {
+        let (lock, cv) = &*self.shared;
+        lock.lock().unwrap().pending = true;
+        cv.notify_one();
+    }
+}
+
+impl Drop for Announcer {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        lock.lock().unwrap().stop = true;
+        cv.notify_one();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// The database's clock in Unix milliseconds: every runner, on every
 /// machine, computes due times from the same clock.
 const DB_NOW_MS: &str = "(extract(epoch FROM now()) * 1000)::bigint";
@@ -134,11 +229,13 @@ const DB_NOW_MS: &str = "(extract(epoch FROM now()) * 1000)::bigint";
 const GROUP_LOCK_SPACE: &str = "raed-group:";
 
 pub struct PgQueue {
-    /// Replaced by `client()` when the server closed it (restart, network
-    /// cut): one query fails, the next one reconnects.
-    client: Mutex<Client>,
-    url: String,
-    schema: String,
+    /// Connections in this schema. Several, so the API's threads and the
+    /// runner don't wait in one line for one connection (measured: with a
+    /// single connection 8 submitting clients got ~160 submits/s). A
+    /// connection the server closed (restart, network cut) is replaced:
+    /// the query that finds it fails, the next one gets a new connection.
+    pool: PgPool,
+    announcer: Announcer,
     /// Unique per queue handle: machine, process, and time it was created.
     runner: String,
     lease: Duration,
@@ -185,24 +282,23 @@ impl PgQueue {
             )?;
         }
         tx.commit()?;
+        drop(client);
+        let set_path = format!("SET search_path TO {schema}");
+        let pool = PgPool::new(url, POOL_SIZE, Duration::from_secs(30), move |c| {
+            c.batch_execute(&set_path)
+        });
 
         let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         Ok(PgQueue {
-            client: Mutex::new(client),
-            url: url.to_string(),
-            schema: schema.to_string(),
+            pool,
+            announcer: Announcer::start(url, schema)?,
             runner: format!("{}:{}:{nanos}", host.trim(), std::process::id()),
             lease,
             max_attempts,
             backoff: Backoff::NONE,
             groups: GroupLimits::new(),
         })
-    }
-
-    /// The notification channel of this queue's schema.
-    fn channel(&self) -> String {
-        channel_for(&self.schema)
     }
 
     /// Calls `on_new_job` whenever a job is queued in `schema`, by any raed
@@ -436,19 +532,11 @@ impl PgQueue {
             .get(0))
     }
 
-    /// The connection, reconnected first if the server closed it. The
-    /// postgres crate notices a dead connection only when a query fails, so
-    /// the query that finds it still fails; the next one gets a new
-    /// connection. The runner identity stays the same, so this queue keeps
-    /// its leases.
-    fn client(&self) -> StoreResult<MutexGuard<'_, Client>> {
-        let mut client = self.client.lock().expect("a query panicked");
-        if client.is_closed() {
-            let mut fresh = Client::connect(&self.url, NoTls)?;
-            fresh.batch_execute(&format!("SET search_path TO {}", self.schema))?;
-            *client = fresh;
-        }
-        Ok(client)
+    /// A connection from the pool (see `pool`). The runner identity stays
+    /// the same whatever connection is used, so this queue keeps its leases
+    /// across reconnects.
+    fn client(&self) -> StoreResult<PooledClient<'_>> {
+        self.pool.get()
     }
 
     /// State and attempts of one job, for inspection.
@@ -489,18 +577,28 @@ impl JobQueue for PgQueue {
         let delay_secs: Option<f64> = delay.map(|d| d.as_secs_f64());
         let l = &spec.limits;
         let mut client = self.client()?;
-        // The job and its dependencies are saved together or not at all.
-        let mut tx = client.transaction()?;
-        let row = tx.query_opt(
-            "INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds, wall_timeout_ms,
-                                     cg_memory_max, cg_cpu_percent, cg_max_pids, idem_key,
-                                     run_after, priority, grp)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                     CASE WHEN $11::float8 IS NULL THEN NULL
-                          ELSE now() + $11::float8 * interval '1 second' END,
-                     $12, $13)
-             ON CONFLICT (idem_key) DO NOTHING
-             RETURNING id",
+        // One statement, so one round trip (it was four: BEGIN, INSERT,
+        // NOTIFY, COMMIT, at ~3 ms each here). A statement is atomic: the
+        // job and its dependencies are saved together or not at all. The
+        // `deps` part always runs (data-modifying WITH), and its foreign
+        // keys are checked at the end of the statement, when the job row
+        // exists. Listeners are told by the announcer, after the commit.
+        let row = client.query_opt(
+            "WITH ins AS (
+                 INSERT INTO queue_jobs (name, program, args, memory, cpu_seconds,
+                                         wall_timeout_ms, cg_memory_max, cg_cpu_percent,
+                                         cg_max_pids, idem_key, run_after, priority, grp)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                         CASE WHEN $11::float8 IS NULL THEN NULL
+                              ELSE now() + $11::float8 * interval '1 second' END,
+                         $12, $13)
+                 ON CONFLICT (idem_key) DO NOTHING
+                 RETURNING id),
+             deps AS (
+                 INSERT INTO job_deps (job_id, dep_id)
+                 SELECT ins.id, unnest($14::bigint[]) FROM ins
+                 ON CONFLICT DO NOTHING)
+             SELECT id FROM ins",
             &[
                 &name,
                 &spec.program,
@@ -515,34 +613,33 @@ impl JobQueue for PgQueue {
                 &delay_secs,
                 &(priority as i16),
                 &group,
+                &after,
             ],
         )?;
-        let done = match row {
+        Ok(match row {
             Some(r) => {
-                let id: i64 = r.get(0);
-                if !after.is_empty() {
-                    tx.execute(
-                        "INSERT INTO job_deps (job_id, dep_id)
-                         SELECT $1, unnest($2::bigint[]) ON CONFLICT DO NOTHING",
-                        &[&id, &after],
-                    )?;
+                // Only a job that can start now is worth waking runners for:
+                // a woken runner claims, and for a delayed job (or one that
+                // waits for others) that claim finds nothing. Those are
+                // found by the runners' own looks when they come due.
+                if delay.is_none() && after.is_empty() {
+                    self.announcer.new_job();
                 }
-                Enqueued { id, created: true }
+                Enqueued {
+                    id: r.get(0),
+                    created: true,
+                }
             }
+            // The key existed: that job. If another raed inserted the same
+            // key at the same moment, PostgreSQL made this insert wait for
+            // its commit, so this (new) statement sees it.
             None => Enqueued {
-                id: tx
+                id: client
                     .query_one("SELECT id FROM queue_jobs WHERE idem_key = $1", &[&key])?
                     .get(0),
                 created: false,
             },
-        };
-        if done.created {
-            // Delivered to every listening raed when (and only if) this
-            // transaction commits: see `listen`.
-            tx.execute("SELECT pg_notify($1, '')", &[&self.channel()])?;
-        }
-        tx.commit()?;
-        Ok(done)
+        })
     }
 
     fn claim(&self, limit: usize) -> StoreResult<Vec<ClaimedJob>> {
@@ -745,7 +842,7 @@ impl JobQueue for PgQueue {
             )?
             .map(|r| r.get(0));
         if new_id.is_some() {
-            client.execute("SELECT pg_notify($1, '')", &[&self.channel()])?;
+            self.announcer.new_job();
         }
         if new_id.is_none()
             && let Some(key) = key
