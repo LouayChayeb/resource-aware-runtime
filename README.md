@@ -18,6 +18,137 @@ Built on Linux (Ubuntu under WSL2). Concepts behind each part: [docs/LEARN.md](d
 
 Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (`after`).
 
+## What it looks like
+
+The web page every `raed` serves (submit jobs, filter by state, cancel, retry, read a job's
+output), in light and dark:
+
+![raed's web page, light](docs/images/web-light.png)
+
+<details>
+<summary>Dark mode</summary>
+
+![raed's web page, dark](docs/images/web-dark.png)
+
+</details>
+
+The Grafana dashboard of the three-`raed` stack (`docker compose up`) under 150 s of mixed load
+(CPU burners, memory holders, sleepers, jobs in a group of 1, and one job in ten failing on
+purpose), with `raed2` killed and restarted in the middle:
+
+![Grafana dashboard under load](docs/images/grafana.png)
+
+## How it works
+
+### The parts
+
+```mermaid
+flowchart TB
+    client["Client: curl or the web page"]
+    graf["Grafana"] --> prom["Prometheus"]
+    client -->|"HTTP + token"| http
+    prom -->|"scrapes /metrics"| http
+    subgraph raed["one raed process"]
+        direction TB
+        http["HTTP server<br/>8 threads, 5 s deadline"] --> api["API<br/>token, limits, queue limit"]
+        sched["Scheduler thread<br/>recurring jobs"] --> api
+        api -.->|wake| runner
+        listen["Listener thread<br/>LISTEN"] -.->|wake| runner
+        runner["Runner<br/>claim, heartbeat, recover, save"] <--> adm["Admission<br/>learned CPU + memory<br/>vs. cgroup budget"]
+        runner --> pool["Worker pool"] --> procs["Job processes<br/>rlimits, cgroups, die with raed"]
+        runner --> hist["History writer thread"]
+    end
+    api -->|"INSERT job"| db[("Queue<br/>SQLite or PostgreSQL")]
+    runner <-->|"claim / complete"| db
+    db -.->|"NOTIFY (PostgreSQL)"| listen
+    hist -->|batches| hdb[("History")]
+```
+
+### A job's trip through two raeds sharing PostgreSQL
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant A as raed A
+    participant DB as PostgreSQL
+    participant B as raed B (idle)
+    participant P as Job process
+    C->>A: POST /jobs {name, program, args}
+    A->>A: check token, limits, queue limit
+    A->>DB: INSERT job and its dependencies (one statement)
+    A-->>C: 201 {id}
+    A->>DB: NOTIFY (one per 5 ms batch, outside the job's commit)
+    DB-->>B: notification wakes B's runner
+    B->>DB: claim (FOR UPDATE SKIP LOCKED), only jobs whose learned<br/>CPU and memory fit: running, runner = B, lease = now + 30 s
+    B->>P: start the process (rlimits, cgroup, dies if B dies)
+    loop every lease / 3
+        B->>DB: heartbeat: lease = now + 30 s (only where runner = B)
+    end
+    P-->>B: exit code, CPU time, peak memory, output
+    B->>DB: one transaction for this turn's results: done, or queued<br/>again with backoff, or failed (only where runner = B)
+    B->>DB: history rows, batched by the history writer thread
+```
+
+### When a raed dies
+
+```mermaid
+sequenceDiagram
+    participant B as raed B
+    participant P as B's job
+    participant DB as PostgreSQL
+    participant C as raed C
+    B->>DB: claim job 7 (lease 30 s)
+    B->>P: start it
+    Note over B,P: kill -9 raed B
+    Note over P: killed too (PR_SET_PDEATHSIG),<br/>so it can't run twice at once
+    Note over DB: no more heartbeats, the lease runs out
+    C->>DB: recover (every lease / 3): job 7 queued again,<br/>"lease of B expired" (failed instead after 3 attempts)
+    C->>DB: claim job 7
+    C->>C: run it, save "done"
+    Note over B,C: A raed that was only frozen and reports late: its success counts<br/>only if nobody took the job over (fencing + the late-success rule)
+```
+
+### A job's states
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued: submitted
+    queued --> running: claimed
+    running --> done: succeeded
+    running --> queued: failed with tries left (backoff), or its runner's lease expired
+    running --> failed: no tries left
+    running --> cancelled: cancelled (process killed)
+    queued --> cancelled: cancelled
+    queued --> failed: a job it waits for failed
+    done --> [*]
+    failed --> [*]
+    cancelled --> [*]
+```
+
+A finished job never changes again; `POST /jobs/{id}/retry` runs a failed or cancelled one as a
+new job, so the old one keeps its error and output.
+
+### Should this job start now? (`--aware`)
+
+```mermaid
+flowchart TD
+    next["next waiting job, in queue order"] --> brake{"stalled?"}
+    brake -- "yes: memory pressure (PSI),<br/>or room reserved for an older job" --> later["not now"]
+    brake -- no --> seen{"name known?"}
+    seen -- "no: never finished" --> probe{"one already<br/>measuring?"}
+    probe -- yes --> later
+    probe -- no --> run0["start it, charged nothing:<br/>it is measured"]
+    seen -- yes --> need["needs = 95th percentile of cores,<br/>largest peak memory (last 20 runs)"]
+    need --> fit{"fits?"}
+    fit -- "yes: in free cores and memory<br/>(cgroup budget, 90 % of memory,<br/>never memory really in use)" --> run["start it, charge its needs"]
+    fit -- no --> waited{"waited<br/>10 s?"}
+    waited -- yes --> hold["reserve: nothing behind it<br/>starts until it fits"]
+    waited -- no --> later
+    run --> ends["it ends: give back exactly its charge,<br/>learn what it really used"]
+    run0 --> ends
+```
+
 ## Measured on this project
 
 | What | Result |
@@ -127,6 +258,7 @@ src/
   ui.html          raed's web page (served at /, compiled in with include_str!)
   bin/raed.rs      the runtime daemon
   bin/hog.rs       misbehaving program used by tests and examples
+docs/images/       screenshots used in this README
 examples/          demos of one feature each; chaos.rs (chaos harness), load.rs (load test),
                    mixed_workload.rs (the workload for scripts/machine*.sh)
 benches/           benchmarks
@@ -197,7 +329,7 @@ come back at once.
 its name used before fit in what is free, instead of running `--workers` jobs whatever they need
 (`--workers` becomes a ceiling). Needs are learned per job name from finished runs: CPU as the
 95th percentile of cores used (too low only slows jobs), memory as the largest peak seen (too low
-gets a job killed). A name never seen before runs alone until measured; a job that waited 10 s
+gets a job killed). Of a name never seen before, one job at a time runs (charged nothing) until one is measured; a job that waited 10 s
 holds back smaller ones until it fits. The budget is the tightest limit of the cgroup `raed` runs
 in and its parents (or the whole machine), 90 % of the memory; `--cores` and `--memory-mb`
 override it. It also watches the cgroup's real memory use and memory pressure, and starts nothing
