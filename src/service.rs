@@ -79,8 +79,11 @@ pub struct ServiceConfig {
     /// waiting job still depends on). `None`: keep them forever.
     pub retention: Option<Duration>,
     /// Refuse new jobs (503 with `Retry-After`) while this many are already
-    /// waiting. `None`: no limit. A soft limit: requests arriving at the same
-    /// moment can each see room and all get in.
+    /// waiting. `None`: no limit. A soft limit: each submit counts, then
+    /// inserts, so submits arriving at the same moment can each see room and
+    /// all get in. Bounded by who can be between the count and the insert at
+    /// once: per raed its HTTP threads (8) and its scheduler, so at most
+    /// 9 x the number of raeds sharing the queue over the limit.
     pub max_queued: Option<u64>,
     /// Limits every job gets, whatever it asks for.
     pub job_limits: JobLimits,
@@ -572,11 +575,23 @@ fn check_access(req: &Request, token: Option<&str>) -> Option<Response> {
     }
 }
 
-/// Compares in time that depends only on the length, not on where the first
-/// difference is, so an attacker can't guess a token one byte at a time by
-/// timing the answers.
-fn same_bytes(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+/// Compares a sent token with the real one in time that depends only on the
+/// length of what was sent: not on where the first difference is (so a
+/// token can't be guessed one byte at a time by timing the answers), and
+/// not on the real token's length either. Returning early when the lengths
+/// differ would answer "wrong length" faster, telling an attacker how long
+/// the token is. Instead every sent byte is compared (with the token
+/// repeated as needed) and the length difference is folded into the result.
+fn same_bytes(sent: &[u8], token: &[u8]) -> bool {
+    if token.is_empty() {
+        // Not reachable: raed refuses to start with an empty token.
+        return false;
+    }
+    let mut diff = sent.len() ^ token.len();
+    for (i, byte) in sent.iter().enumerate() {
+        diff |= usize::from(byte ^ token[i % token.len()]);
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// `localhost:7878`, `127.0.0.1`, `[::1]:7878`, ... (the port is ignored).
@@ -1271,6 +1286,27 @@ pub fn stop_on_signals() -> &'static AtomicBool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_matches_only_itself_whatever_the_length_sent() {
+        let token = b"s3cret-token";
+        assert!(same_bytes(token, token));
+        for wrong in [
+            &b""[..],
+            b"s",
+            b"s3cret-toke",          // a prefix
+            b"s3cret-tokenX",        // one byte more
+            b"s3cret-tokens3cret-t", // the token repeated: equal byte by byte
+            b"s3cret-tokem",         // last byte differs
+            b"x3cret-token",         // first byte differs
+        ] {
+            assert!(
+                !same_bytes(wrong, token),
+                "{:?}",
+                String::from_utf8_lossy(wrong)
+            );
+        }
+    }
 
     /// The race the idempotency key exists for: two raeds both read "run
     /// due at T" before either has recorded it, then both queue it.
