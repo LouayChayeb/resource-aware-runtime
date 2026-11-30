@@ -350,3 +350,7 @@ PERF=1 ./scripts/load.sh sqlite         # with a CPU profile of raed (perf from 
 # every interleaving of small scenarios on the lock-free queue (loom)
 RUSTFLAGS="--cfg rae_loom" CARGO_TARGET_DIR=target/loom cargo test --release --test loom_ring
 ```
+
+---
+
+Built with the help of Claude.
