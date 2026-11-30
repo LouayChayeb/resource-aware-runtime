@@ -46,7 +46,7 @@ Jobs can also wait: for a start time (`delay_ms`) or for other jobs to succeed (
 - **Thread jobs can't be limited or killed** from outside; only process jobs get hard limits and cancellation.
 - **SQLite means one machine.** Recovery there checks process ids, which the OS eventually reuses.
 - **`raed` claims only as many jobs as it has workers**, so "running" is true; the price is about 1 ms of idle per job per worker.
-- **The queue limit is soft**: submissions arriving at the same moment can each see room, so the queue can overshoot it by a few.
+- **The queue limit is soft**: submissions arriving at the same moment can each see room, so the queue can overshoot it, by at most 9 per `raed` (its 8 HTTP threads and its scheduler can each be between counting and inserting).
 - **Groups are configured per `raed`.** Every `raed` sharing a PostgreSQL queue must get the same `--group` limits; a `raed` that doesn't know a group leaves its jobs alone.
 - **Idle `raed`s look for work every 320 ms at most.** A job submitted to the same `raed` wakes it at once; on PostgreSQL one submitted through another `raed` wakes it within a few milliseconds (`LISTEN`/`NOTIFY`, announced in 5 ms batches); a delayed job coming due can start up to 320 ms late.
 - **A frozen `raed` (not dead, just stopped past its lease) can't be told from a dead one.** Its jobs keep running while other `raed`s run them again, so a concurrency group can physically run over its limit until it wakes up. A killed `raed`'s jobs die with it (`PR_SET_PDEATHSIG`), but only the job's own process: programs a job starts itself can outlive it.
