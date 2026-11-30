@@ -30,7 +30,6 @@ x-raed: &raed
     # raed listens on 0.0.0.0 inside its container, so it insists on a
     # token. Set your own: RAE_TOKEN=... docker compose up --build -d
     RAE_TOKEN: ${RAE_TOKEN:-demo}
-  # raed takes each flag's value as the next argument (no --flag=value).
   command: [--listen, "0.0.0.0:7878", --postgres, "postgresql://postgres@postgres:5432/postgres",
             --lease-secs, "5", --workers, "8", --aware, --group, gpu=1]
   cpus: 2

@@ -56,6 +56,81 @@ use std::time::Duration;
 use runtime::exec::admission::Budget;
 use runtime::service::{Backend, GroupLimits, JobLimits, Service, ServiceConfig, stop_on_signals};
 
+/// Flags followed by a value (`--workers 8` or `--workers=8`).
+const VALUE_FLAGS: [&str; 16] = [
+    "--listen",
+    "--workers",
+    "--data",
+    "--postgres",
+    "--schema",
+    "--lease-secs",
+    "--retry-backoff-ms",
+    "--retention-days",
+    "--max-queued",
+    "--default-timeout-secs",
+    "--max-timeout-secs",
+    "--max-memory-mb",
+    "--group",
+    "--cores",
+    "--memory-mb",
+    "--token",
+];
+/// Flags that stand alone.
+const SWITCHES: [&str; 2] = ["--aware", "--no-brake"];
+
+const USAGE: &str = "usage: raed [--listen ADDR] [--workers N] [--data DIR]
+            [--postgres URL [--schema NAME] [--lease-secs S]]
+            [--retry-backoff-ms MS] [--retention-days N] [--max-queued N]
+            [--default-timeout-secs S] [--max-timeout-secs S] [--max-memory-mb M]
+            [--group NAME=MAX]... [--aware [--cores C] [--memory-mb M] [--no-brake]]
+            [--token TOKEN]   (or the RAE_TOKEN environment variable)
+Each flag's value may follow it (--workers 8) or be joined with = (--workers=8).
+Details: the top of src/bin/raed.rs, or README.md.";
+
+/// Checks the command line and returns it with every `--flag=value` split
+/// into `--flag`, `value`. A flag raed doesn't know, a value with no flag,
+/// or a flag missing its value is an error: silently ignoring one (as
+/// `--listen=0.0.0.0:7878` once was) leaves raed running with settings
+/// nobody asked for.
+fn parse_args(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let arg = &raw[i];
+        let (flag, joined) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        if SWITCHES.contains(&flag) {
+            if joined.is_some() {
+                return Err(format!("{flag} takes no value"));
+            }
+            out.push(flag.to_string());
+        } else if VALUE_FLAGS.contains(&flag) {
+            let value = match joined {
+                Some(v) => v,
+                None => {
+                    i += 1;
+                    match raw.get(i) {
+                        Some(v) if !v.starts_with("--") => v.clone(),
+                        _ => return Err(format!("{flag} needs a value")),
+                    }
+                }
+            };
+            out.push(flag.to_string());
+            out.push(value);
+        } else if flag.starts_with("--") {
+            return Err(format!("unknown flag {flag}"));
+        } else {
+            return Err(format!(
+                "unexpected argument {arg:?} (values follow their flag)"
+            ));
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 /// Every `--group NAME=MAX`, e.g. `--group gpu=1 --group backup=2`.
 fn groups(args: &[String]) -> GroupLimits {
     args.windows(2)
@@ -85,7 +160,18 @@ fn secs_or_none(
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return;
+    }
+    let args = match parse_args(&raw) {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("raed: {e}\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
     let option = |name: &str| {
         args.iter()
             .position(|a| a == name)
@@ -209,5 +295,50 @@ fn main() {
             eprintln!("raed: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+
+    fn parse(args: &str) -> Result<Vec<String>, String> {
+        let raw: Vec<String> = args.split_whitespace().map(String::from).collect();
+        parse_args(&raw)
+    }
+
+    #[test]
+    fn a_value_may_follow_its_flag_or_be_joined_with_equals() {
+        let want = "--listen 0.0.0.0:7878 --group gpu=1 --aware --workers 8";
+        assert_eq!(parse(want).unwrap(), want.split(' ').collect::<Vec<_>>());
+        assert_eq!(
+            parse("--listen=0.0.0.0:7878 --group=gpu=1 --aware --workers=8").unwrap(),
+            parse(want).unwrap()
+        );
+        // A URL with = in it stays whole.
+        assert_eq!(
+            parse("--postgres=postgresql://u@h/db?sslmode=disable").unwrap(),
+            ["--postgres", "postgresql://u@h/db?sslmode=disable"]
+        );
+    }
+
+    #[test]
+    fn mistakes_are_refused_instead_of_ignored() {
+        assert_eq!(
+            parse("--listn 0.0.0.0:7878").unwrap_err(),
+            "unknown flag --listn"
+        );
+        assert_eq!(parse("--workers").unwrap_err(), "--workers needs a value");
+        assert_eq!(
+            parse("--workers --aware").unwrap_err(),
+            "--workers needs a value"
+        );
+        assert_eq!(parse("--aware=yes").unwrap_err(), "--aware takes no value");
+        assert!(
+            parse("8")
+                .unwrap_err()
+                .starts_with("unexpected argument \"8\"")
+        );
+        assert!(parse("").unwrap().is_empty());
     }
 }
