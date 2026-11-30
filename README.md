@@ -137,9 +137,27 @@ scripts/           delegated.sh: run inside a cgroup systemd delegates to you
                    machine.sh, machine_compare.sh: raed on a small cgroup "machine", measured
                    machine_parallel.sh: the same jobs with GNU parallel
                    load.sh: load test (PERF=1: with a CPU profile)
+                   compose_demo.sh: kill a raed of the compose.yaml stack under load
+compose.yaml, Dockerfile   3 raeds + PostgreSQL + Prometheus + Grafana
+monitoring/compose/        Prometheus and Grafana settings for compose.yaml
+.github/workflows/ci.yml   fmt, clippy, the whole suite with PostgreSQL, loom, on every push
 monitoring/        Prometheus config, Grafana data source and dashboard
 docs/LEARN.md      the concepts, with where each one lives in the code
 ```
+
+## Run the whole thing with one command
+
+Three `raed`s on one PostgreSQL queue, each in a container limited to 2 cores and 1 GiB and
+started with `--aware`, plus Prometheus and Grafana (`compose.yaml`, `Dockerfile`):
+
+```bash
+docker compose up --build -d        # pages: localhost:7881, 7882, 7883; Grafana: localhost:3000
+./scripts/compose_demo.sh           # 30 jobs through raed1; kills raed2 meanwhile; all end done
+docker compose down -v              # stop and delete everything
+```
+
+The job API needs the token `$RAE_TOKEN` (default `demo`; set your own before `up`). Every port
+is published on 127.0.0.1 only, and PostgreSQL, which trusts every connection, not at all.
 
 ## Run the service
 

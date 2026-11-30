@@ -1,0 +1,84 @@
+# Three raeds sharing one PostgreSQL queue, with Prometheus and Grafana:
+#
+#   docker compose up --build -d
+#
+#   raed pages:  http://localhost:7881  7882  7883   (token: $RAE_TOKEN, default "demo")
+#   Prometheus:  http://localhost:9090
+#   Grafana:     http://localhost:3000               (dashboard "Runtime", no login)
+#
+#   docker compose kill raed2       # its jobs move to the others once its lease (5 s) ends
+#   docker compose start raed2
+#   docker compose down -v          # stop and delete everything, queue included
+#
+# Each raed is its own small "machine": a container limited to 2 cores and
+# 1 GiB, and --aware starts only the jobs that fit in it. Every port is
+# published on 127.0.0.1 only. PostgreSQL trusts every connection, so it is
+# not published at all: only the containers on this network reach it.
+
+x-raed: &raed
+  build:
+    context: .
+    # The build downloads crates; under WSL, Docker's default build network
+    # may have no DNS. The host's network does.
+    network: host
+  image: raed:local
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+  environment:
+    # raed listens on 0.0.0.0 inside its container, so it insists on a
+    # token. Set your own: RAE_TOKEN=... docker compose up --build -d
+    RAE_TOKEN: ${RAE_TOKEN:-demo}
+  # raed takes each flag's value as the next argument (no --flag=value).
+  command: [--listen, "0.0.0.0:7878", --postgres, "postgresql://postgres@postgres:5432/postgres",
+            --lease-secs, "5", --workers, "8", --aware, --group, gpu=1]
+  cpus: 2
+  mem_limit: 1g
+
+services:
+  postgres:
+    image: postgres:18.1
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  raed1:
+    <<: *raed
+    ports: ["127.0.0.1:7881:7878"]
+  raed2:
+    <<: *raed
+    ports: ["127.0.0.1:7882:7878"]
+  raed3:
+    <<: *raed
+    ports: ["127.0.0.1:7883:7878"]
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./monitoring/compose/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["127.0.0.1:9090:9090"]
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/runtime.json
+    volumes:
+      - ./monitoring/compose/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3000:3000"]
+
+volumes:
+  pgdata:

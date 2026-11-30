@@ -1,0 +1,10 @@
+# compose.yaml's Prometheus: reads /metrics of the three raeds every 2 s,
+# by their names on the compose network.
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+scrape_configs:
+  - job_name: raed
+    static_configs:
+      - targets: ["raed1:7878", "raed2:7878", "raed3:7878"]
